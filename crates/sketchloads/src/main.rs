@@ -243,6 +243,10 @@ impl App {
     }
     fn open(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new().add_filter("SketchLoads project", &["sketchloads"]).pick_file() else { return };
+        self.open_path(ctx, path);
+    }
+    /// Open a project file (from File > Open, or a .sketchloads file double-clicked in Windows).
+    fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         let res: Result<ProjectFile, String> = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
         match res {
             Ok(f) if !f.levels.is_empty() => {
@@ -962,7 +966,11 @@ fn fill_polygon(painter: &egui::Painter, pts: &[Pos2], col: Color32) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(p) = self.pending.take() {
-            self.import_path(ctx, p);
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sketchloads")) {
+                self.open_path(ctx, p);
+            } else {
+                self.import_path(ctx, p);
+            }
         }
         egui::TopBottomPanel::top("menu").frame(egui::Frame::none().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(8.0, 4.0))).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1005,7 +1013,13 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 860.0]).with_title("SketchLoads"),
+        viewport: {
+            let v = egui::ViewportBuilder::default().with_inner_size([1400.0, 860.0]).with_title("SketchLoads");
+            match eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png")) {
+                Ok(icon) => v.with_icon(icon),
+                Err(_) => v,
+            }
+        },
         ..Default::default()
     };
     let mut app = App::new();

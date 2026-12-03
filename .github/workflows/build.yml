@@ -43,6 +43,14 @@ jobs:
           Copy-Item pdfium/bin/pdfium.dll dist/
           Copy-Item pdfium/LICENSE dist/PDFIUM-LICENSE.txt -ErrorAction SilentlyContinue
           Compress-Archive -Path dist/* -DestinationPath "SketchLoads-$ver-portable.zip" -Force
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" installer\sketchloads.iss
       - name: Publish a test pre-release (branch pushes)
         # release files rather than Actions artifacts, so builds don't use the Actions storage quota
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')
@@ -55,9 +63,13 @@ jobs:
           make_latest: false
           overwrite_files: true
           body: Test build of branch ${{ github.ref_name }} (commit ${{ github.sha }}). Not a release.
-          files: SketchLoads-*-portable.zip
+          files: |
+            installer/Output/SketchLoads-Setup-*.exe
+            SketchLoads-*-portable.zip
       - name: Publish a release (version tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: SketchLoads-*-portable.zip
+          files: |
+            installer/Output/SketchLoads-Setup-*.exe
+            SketchLoads-*-portable.zip

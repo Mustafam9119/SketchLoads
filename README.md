@@ -21,11 +21,15 @@ Owner: Rami Qureshi (AES Software Development) · Reviewer: Chen Wei
 **The defaults are starting values (Brisbane-like) only. Check them on every project** against the climate data, NCC Section J and the brief.
 
 ## Download
-Every push builds the app on Windows and runs the tests, so a download is always ready:
-- **Releases → "test build"** has the latest build of each branch.
-- **Version tags (`v*`)** get a proper release.
+Downloads are on the repo's **Releases** page, not under Actions. Every push builds the app on Windows and runs the tests:
+- **"SketchLoads … test build (main)"** is the latest build of each branch;
+- **version tags (`v*`)** get a proper release.
 
-Unzip, keep `pdfium.dll` next to `SketchLoads.exe`, and run it. The exe isn't signed yet, so SmartScreen may ask: click "More info", then "Run anyway".
+Each build has two downloads:
+- **`SketchLoads-Setup-<version>.exe`, the installer.** It adds Start-menu and desktop shortcuts and opens `.sketchloads` files with a double-click. It installs for your user only, so no admin rights are needed.
+- **`SketchLoads-<version>-portable.zip`.** Unzip it and run `SketchLoads.exe`, keeping `pdfium.dll` next to it.
+
+Nothing is signed yet, so SmartScreen may ask: click "More info", then "Run anyway".
 
 ## Code
 | Folder | What |

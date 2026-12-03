@@ -1,8 +1,8 @@
 ; Inno Setup script for SketchLoads. Built by the GitHub workflow:
-;   ISCC.exe /DAppVersion=0.12.0 installer\sketchloads.iss
+;   ISCC.exe /DAppVersion=0.13.0 installer\sketchloads.iss
 ; (the workflow passes the version from crates/sketchloads/Cargo.toml; the default below is for a manual build)
 #ifndef AppVersion
-  #define AppVersion "0.12.0"
+  #define AppVersion "0.13.0"
 #endif
 
 [Setup]

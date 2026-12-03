@@ -158,6 +158,7 @@ impl App {
                                 AhuOa::FromRooms => "From the rooms",
                                 AhuOa::Fixed(_) => "Fixed L/s",
                                 AhuOa::PercentSupply(_) => "% of supply air",
+                                AhuOa::MultipleSpaces => "Rooms, multiple-spaces",
                             };
                             egui::ComboBox::from_id_salt("ahuoa").selected_text(cur).width(170.0).show_ui(ui, |ui| {
                                 if ui.selectable_label(s.oa == AhuOa::FromRooms, "From the rooms").clicked() {
@@ -169,6 +170,9 @@ impl App {
                                 if ui.selectable_label(matches!(s.oa, AhuOa::PercentSupply(_)), "% of supply air").clicked() {
                                     s.oa = AhuOa::PercentSupply(15.0);
                                 }
+                                if ui.selectable_label(s.oa == AhuOa::MultipleSpaces, "Rooms, multiple-spaces").on_hover_text("Raises the outdoor air so the room with the highest outdoor-air share still gets its amount: Y = X / (1 + X − Z). Check against AS 1668.2 before using for compliance.").clicked() {
+                                    s.oa = AhuOa::MultipleSpaces;
+                                }
                             });
                             match &mut s.oa {
                                 AhuOa::Fixed(v) => {
@@ -179,6 +183,9 @@ impl App {
                                 }
                                 AhuOa::FromRooms => {
                                     ui.label(format!("{:.0} L/s", c.block.oa_l_s));
+                                }
+                                AhuOa::MultipleSpaces => {
+                                    ui.label(format!("{:.0} L/s (rooms add up to {:.0})", c.sizing.coil.oa_l_s, c.block.oa_l_s));
                                 }
                             }
                         });
@@ -260,7 +267,7 @@ impl App {
                     }
                 });
                 ui.label(egui::RichText::new(&sz.note).small().color(Color32::GRAY));
-                ui.label(egui::RichText::new("Outdoor air is the sum of the rooms. The AS 1668.2 multiple-enclosure calculation is not applied. Fan heat is not added.").small().color(Color32::GRAY));
+                ui.label(egui::RichText::new(if a.settings.oa == AhuOa::MultipleSpaces { "Outdoor air uses the multiple-spaces equation Y = X / (1 + X − Z). [CHECK] against AS 1668.2 before using it for compliance. Fan heat is not added." } else { "Outdoor air is the sum of the rooms unless another option is chosen. Fan heat is not added." }).small().color(Color32::GRAY));
                 if sz.supply_l_s > 0.0 {
                     egui::CollapsingHeader::new("Air quantity per room").show(ui, |ui| {
                         egui::Grid::new("roomair").num_columns(3).striped(true).show(ui, |ui| {
@@ -580,5 +587,108 @@ impl App {
             }
         });
         self.show_3d = open;
+    }
+}
+
+impl App {
+    // ------------------------------------------------------------ the project's own constructions
+    pub(crate) fn layers_window(&mut self, ctx: &egui::Context) {
+        use crate::constructions::{Construction, Element, Layer, MATERIALS};
+        if !self.show_layers {
+            return;
+        }
+        let mut open = true;
+        let d = &mut self.design;
+        egui::Window::new("My constructions").open(&mut open).default_width(560.0).default_height(480.0).show(ctx, |ui| {
+            ui.label(egui::RichText::new("Build a wall or roof from layers, outside to inside. Its U-value and weight are calculated. Choose it under Data > Climate and method. Material values are generic: check them against the product data.").small().color(Color32::GRAY));
+            ui.horizontal(|ui| {
+                for (label, element) in [("+ Wall", Element::Wall), ("+ Roof", Element::Roof)] {
+                    if ui.button(label).clicked() {
+                        let n = d.custom_constructions.len() + 1;
+                        d.custom_constructions.push(Construction { name: format!("My construction {n}"), element, layers: vec![Layer::Solid { material: MATERIALS[0].0.into(), thickness: 0.11, k: MATERIALS[0].1, density: MATERIALS[0].2 }] });
+                    }
+                }
+            });
+            let mut remove = None;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for (ci, c) in d.custom_constructions.iter_mut().enumerate() {
+                    ui.push_id(("con", ci), |ui| {
+                        ui.separator();
+                        let old = c.name.clone();
+                        ui.horizontal(|ui| {
+                            ui.label(if c.element == Element::Wall { "Wall" } else { "Roof" });
+                            ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(240.0));
+                            ui.strong(format!("U {:.2} W/m²K · {:.0} kg/m² · {:?}", c.u_value(), c.surface_density(), c.weight()));
+                            if ui.small_button("Remove").clicked() {
+                                remove = Some(ci);
+                            }
+                        });
+                        // keep the project pointing at this construction when it is renamed
+                        if c.name != old {
+                            for f in [&mut d.wall_construction, &mut d.roof_construction] {
+                                if *f == old {
+                                    *f = c.name.clone();
+                                }
+                            }
+                        }
+                        let mut drop_layer = None;
+                        for (li, l) in c.layers.iter_mut().enumerate() {
+                            ui.push_id(li, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(18.0);
+                                    match l {
+                                        Layer::Solid { material, thickness, k, density } => {
+                                            egui::ComboBox::from_id_salt("mat").selected_text(material.clone()).width(150.0).show_ui(ui, |ui| {
+                                                for (name, mk, md) in MATERIALS {
+                                                    if ui.selectable_label(*material == name, name).clicked() {
+                                                        *material = name.to_string();
+                                                        *k = mk;
+                                                        *density = md;
+                                                    }
+                                                }
+                                            });
+                                            let mut mm = *thickness * 1000.0;
+                                            if ui.add(egui::DragValue::new(&mut mm).speed(1.0).range(0.1..=2000.0).suffix(" mm")).changed() {
+                                                *thickness = mm / 1000.0;
+                                            }
+                                            ui.add(egui::DragValue::new(k).speed(0.005).range(0.005..=400.0).prefix("k ")).on_hover_text("Conductivity, W/m·K");
+                                            ui.add(egui::DragValue::new(density).speed(5.0).range(1.0..=9000.0).suffix(" kg/m³"));
+                                        }
+                                        Layer::Resistance { name, r } => {
+                                            ui.add(egui::TextEdit::singleline(name).desired_width(150.0));
+                                            ui.add(egui::DragValue::new(r).speed(0.01).range(0.0..=20.0).prefix("R ")).on_hover_text("Resistance, m²K/W");
+                                        }
+                                    }
+                                    if ui.small_button("Remove").clicked() {
+                                        drop_layer = Some(li);
+                                    }
+                                });
+                            });
+                        }
+                        if let Some(li) = drop_layer {
+                            c.layers.remove(li);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_space(18.0);
+                            if ui.small_button("+ Material layer").clicked() {
+                                c.layers.push(Layer::Solid { material: MATERIALS[3].0.into(), thickness: 0.013, k: MATERIALS[3].1, density: MATERIALS[3].2 });
+                            }
+                            if ui.small_button("+ Air space").clicked() {
+                                c.layers.push(Layer::Resistance { name: "Air space".into(), r: 0.17 });
+                            }
+                        });
+                    });
+                }
+            });
+            if let Some(ci) = remove {
+                let name = d.custom_constructions.remove(ci).name;
+                for f in [&mut d.wall_construction, &mut d.roof_construction] {
+                    if *f == name {
+                        f.clear();
+                    }
+                }
+            }
+        });
+        self.show_layers = open;
     }
 }

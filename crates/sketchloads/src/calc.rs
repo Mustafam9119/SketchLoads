@@ -142,7 +142,7 @@ pub fn ahu_calc(d: &Design, loc: &Location, ahu: &Ahu, res: &Results) -> AhuCalc
     let ids: Vec<u32> = ahu.zones.iter().flat_map(|z| z.room_ids.iter().copied()).collect();
     // a room's air is sized on its highest room sensible heat, which can fall at a different hour from its total peak
     let rsh_peak = |id: &u32, l: &Loads| res.profiles.get(id).map(|p| p.rsh.iter().copied().fold(0.0, f64::max)).unwrap_or(l.rsh);
-    let rooms: Vec<coil::RoomAir> = ids.iter().filter_map(|id| res.loads.get(id).map(|l| coil::RoomAir { id: *id, rsh_peak: rsh_peak(id, l), cool_total: l.cool_total(), heating: l.heating })).collect();
+    let rooms: Vec<coil::RoomAir> = ids.iter().filter_map(|id| res.loads.get(id).map(|l| coil::RoomAir { id: *id, rsh_peak: rsh_peak(id, l), cool_total: l.cool_total(), heating: l.heating, oa_l_s: l.oa_l_s })).collect();
     let oa: f64 = ids.iter().filter_map(|id| res.loads.get(id)).map(|l| l.oa_l_s).sum();
     let room = coil::Air { t: d.cool_in_c, w: d.cool_in_w };
     let hot = loc.month(loc.hottest_month());

@@ -6,7 +6,7 @@ SketchLoads is an AES desktop app for Windows, written in Rust. Drawings are imp
 
 Owner: Rami Qureshi (AES Software Development) · Reviewer: Chen Wei
 
-## What it does (v0.12)
+## What it does (v0.13)
 - **Drawings:** imports a PDF page (through Pdfium) or an image at 1:N, or sets the scale from two points a known distance apart.
 - **Tracing:** rooms are traced corner by corner, as in SketchFlow, with the same snapping.
 - **Walls from the trace.** Each wall is external (red), internal, or a partition next to an unconditioned room (dashed orange), and has a compass bearing from the project's north angle.
@@ -19,6 +19,9 @@ Owner: Rami Qureshi (AES Software Development) · Reviewer: Chen Wei
 - **AHU sizing:** constant volume, VAV, heat pump / VRF and direct evaporative systems; coil by leaving temperature, bypass factor or fixed air quantity; reheat; heat exchanger or indirect evaporative cooler on the outdoor air; chilled and heating water circuits; a psychrometric chart per AHU.
 - **Outputs:** project summary with input checks, load profile graphs, a 3D view, a PDF load report with selectable sections, and an Excel export.
 - **Editing many rooms:** a rooms table with fill-down, on this level or the whole project.
+- **Plan tools:** Shift+click selects several rooms; drag a selected room to move them all, Duplicate (Ctrl+D) copies them. A Dimension tool measures between two points, and Move drawing drags a PDF into place.
+- **My constructions:** build your own walls and roofs from material layers.
+- **Sun and shade check:** for the selected room, the share of each window in direct sun at any month and hour.
 - **Batch use:** `SketchLoads.exe project.sketchloads --report out.pdf --excel out.xlsx` writes the report without opening a window.
 
 ## Values that must be checked on every project
@@ -26,14 +29,13 @@ SketchLoads ships no copied climate or standards data. These are starting values
 - **Climate data.** The default location is a placeholder (Brisbane's position, the same design point every month). Enter the project's design data.
 - **Clear-sky sun model.** An open model (Meinel direct beam, Liu and Jordan diffuse), not ASHRAE's, which needs per-location data AES doesn't hold.
 - **Thermal storage.** The conduction and radiant time series are computed first-order responses, not ASHRAE's published tables. Results have not yet been compared with a published worked example.
-- **Outdoor air.** AHU outdoor air is the sum of the rooms. The AS 1668.2 multiple-enclosure calculation is not applied, because AES doesn't hold the standard.
+- **Outdoor air.** AHU outdoor air is the sum of the rooms by default. A multiple-spaces option (Y = X / (1 + X − Z)) is available, but it has not been compared with the AS 1668.2 procedure, because AES doesn't hold the standard.
 - **Materials, glazing, space types, radiant fractions, sol-air factor, daily temperature profile, weight class limits.** All generic.
 
 ## Not built yet
-- Dimensions, multi-select with move and copy, and moving a drawing with the mouse (SketchFlow plan tools).
-- An editor for your own material layers (the project file accepts custom constructions, but there is no screen for them).
-- A shadow preview by month and hour.
 - Fan heat, duct gains and humidity control equipment.
+- A drawn shadow on the plan (the sun and shade check gives percentages).
+- Undo.
 
 ## Download
 Downloads are on the repo's **Releases** page, not under Actions. Every push builds the app on Windows and runs the tests:
@@ -54,7 +56,7 @@ Nothing is signed yet, so SmartScreen may ask: click "More info", then "Run anyw
 | `docs/` | Notes on how the canvas maps to SketchFlow. |
 
 ```
-cargo test --workspace          # 45 tests, each calculation checked by hand in its comments
+cargo test --workspace          # 48 tests, each calculation checked by hand in its comments
 cargo run -p sketchloads        # needs pdfium.dll / libpdfium.so next to the binary for PDFs
 ```
 

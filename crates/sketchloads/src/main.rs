@@ -111,6 +111,8 @@ struct Level {
     rooms: Vec<Room>,
     /// neighbouring buildings that shade this level
     buildings: Vec<Obstruction>,
+    /// dimension lines drawn on the plan
+    dims: Vec<[(f64, f64); 2]>,
 }
 
 /// A drawing as saved: the same fields SketchFlow saves for `floor.bg`.
@@ -147,6 +149,8 @@ struct LevelFile {
     rooms: Vec<Room>,
     #[serde(default)]
     buildings: Vec<Obstruction>,
+    #[serde(default)]
+    dims: Vec<[(f64, f64); 2]>,
 }
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
@@ -176,6 +180,8 @@ enum Tool {
     Room,
     Window,
     Building,
+    Dimension,
+    MoveDrawing,
     Calibrate,
 }
 
@@ -225,6 +231,15 @@ struct App {
     under: Underlays,
     snap: SnapCfg,
     sel: Option<usize>,
+    /// more selected rooms (Shift+click), besides `sel`
+    multi: Vec<usize>,
+    /// rooms being dragged: where the drag started and each room's corners at that moment
+    drag: Option<((f64, f64), Vec<(usize, Vec<(f64, f64)>)>)>,
+    /// first point of a dimension being drawn
+    dim_first: Option<(f64, f64)>,
+    show_layers: bool,
+    /// month (0-11) and hour for the sun and shade check
+    shade_at: (usize, usize),
     bg_sel: usize,
     next_id: u32,
     toast: Option<(String, f64)>,
@@ -237,7 +252,7 @@ struct App {
 impl App {
     fn new() -> Self {
         App {
-            levels: vec![Level { id: "L1".into(), name: "Ground".into(), bgs: vec![], rooms: vec![], buildings: vec![] }],
+            levels: vec![Level { id: "L1".into(), name: "Ground".into(), bgs: vec![], rooms: vec![], buildings: vec![], dims: vec![] }],
             cur: 0,
             cam: Camera::default(),
             need_fit: true,
@@ -249,6 +264,11 @@ impl App {
             under: Underlays::default(),
             snap: SnapCfg::default(),
             sel: None,
+            multi: vec![],
+            drag: None,
+            dim_first: None,
+            show_layers: false,
+            shade_at: (11, 15),
             bg_sel: 0,
             next_id: 1,
             toast: None,
@@ -288,6 +308,42 @@ impl App {
         self.tool = t;
         self.tracer.pts.clear();
         self.cal_pts.clear();
+        self.dim_first = None;
+        self.drag = None;
+    }
+
+    /// Indices of every selected room on this level.
+    fn selected_rooms(&self) -> Vec<usize> {
+        let n = self.level().rooms.len();
+        let mut v: Vec<usize> = self.sel.into_iter().chain(self.multi.iter().copied()).filter(|i| *i < n).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+    fn delete_selected(&mut self) {
+        for i in self.selected_rooms().into_iter().rev() {
+            self.level_mut().rooms.remove(i);
+        }
+        self.sel = None;
+        self.multi.clear();
+    }
+    /// Copy the selected rooms 1 m to the right and down, with their windows; the copies become the selection.
+    fn duplicate_selected(&mut self) {
+        let picked = self.selected_rooms();
+        if picked.is_empty() {
+            return;
+        }
+        let mut new = vec![];
+        for i in picked {
+            let mut r = self.level().rooms[i].clone();
+            r.id = self.new_id();
+            r.name = format!("{} copy", r.name);
+            r.pts = r.pts.iter().map(|p| (p.0 + 1.0, p.1 - 1.0)).collect();
+            self.level_mut().rooms.push(r);
+            new.push(self.level().rooms.len() - 1);
+        }
+        self.sel = new.first().copied();
+        self.multi = new.into_iter().skip(1).collect();
     }
 
     /// Corners and walls of the rooms on this level (and the trace in progress) to snap to.
@@ -331,7 +387,7 @@ impl App {
             levels: self
                 .levels
                 .iter()
-                .map(|l| LevelFile { id: l.id.clone(), name: l.name.clone(), bgs: l.bgs.iter().map(BgFile::from).collect(), rooms: l.rooms.clone(), buildings: l.buildings.clone() })
+                .map(|l| LevelFile { id: l.id.clone(), name: l.name.clone(), bgs: l.bgs.iter().map(BgFile::from).collect(), rooms: l.rooms.clone(), buildings: l.buildings.clone(), dims: l.dims.clone() })
                 .collect(),
         }
     }
@@ -363,7 +419,7 @@ impl App {
         self.location = f.location;
         self.info = f.info;
         self.report = f.report;
-        self.levels = f.levels.into_iter().map(|l| Level { id: l.id, name: l.name, bgs: l.bgs.into_iter().map(Bg::from).collect(), rooms: l.rooms, buildings: l.buildings }).collect();
+        self.levels = f.levels.into_iter().map(|l| Level { id: l.id, name: l.name, bgs: l.bgs.into_iter().map(Bg::from).collect(), rooms: l.rooms, buildings: l.buildings, dims: l.dims }).collect();
         self.prune_systems();
     }
     /// Take deleted rooms off their zones.
@@ -371,10 +427,16 @@ impl App {
         let ids: Vec<u32> = self.levels.iter().flat_map(|l| l.rooms.iter().map(|r| r.id)).collect();
         systems::prune(&mut self.ahus, &|id| ids.contains(&id));
     }
+    /// A new id that no room, AHU or zone is using (also safe for files whose counter is behind).
     fn new_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+        loop {
+            let id = self.next_id;
+            self.next_id += 1;
+            let used = self.levels.iter().any(|l| l.rooms.iter().any(|r| r.id == id)) || self.ahus.iter().any(|a| a.id == id || a.zones.iter().any(|z| z.id == id));
+            if !used {
+                return id;
+            }
+        }
     }
 
     /// Open a project file (from File > Open, or a .sketchloads file double-clicked in Windows).
@@ -561,7 +623,9 @@ impl App {
                     (Tool::Room, "Room", "Trace a room: click each corner", true),
                     (Tool::Window, "Window", "Click an external wall (red) to place a window", true),
                     (Tool::Building, "Building", "Trace a neighbouring building that shades this one", true),
+                    (Tool::Dimension, "Dimension", "Click two points to draw a dimension", true),
                     (Tool::Calibrate, "Scale drawing", "Click two points a known distance apart", has_bg),
+                    (Tool::MoveDrawing, "Move drawing", "Drag the selected drawing to line it up", has_bg),
                 ] {
                     let on = self.tool == t;
                     let r = ui.add_enabled(enabled, egui::Button::new(label).fill(if on { Color32::from_rgb(0xF2, 0xF4, 0xF6) } else { Color32::WHITE }).stroke(if on { Stroke::new(1.0_f32, canvas::WATER) } else { Stroke::NONE }));
@@ -603,7 +667,8 @@ impl App {
             let (pts, edges) = self.snap_targets();
             let anchor = match self.tool {
                 Tool::Room | Tool::Building => self.tracer.pts.last().copied(),
-                Tool::Window => None,
+                Tool::Window | Tool::MoveDrawing => None,
+                Tool::Dimension => self.dim_first,
                 Tool::Calibrate => self.cal_pts.last().copied(),
                 Tool::Select => None,
             };
@@ -653,8 +718,7 @@ impl App {
                                         self.level_mut().buildings.push(Obstruction { name: format!("Building {n}"), pts: p, height: 10.0 });
                                     }
                                 } else if p.len() >= 3 && canvas::poly_area(&p) > 1e-4 {
-                                    let id = self.next_id;
-                                    self.next_id += 1;
+                                    let id = self.new_id();
                                     self.level_mut().rooms.push(Room { id, name: format!("Room {id}"), pts: p, height: 2.7, space_type: "Office".into(), window_ratio: None, roof_exposed: true, floor_exposed: false, people: None, unconditioned: false, windows: vec![], oa: None });
                                     self.sel = Some(self.level().rooms.len() - 1);
                                 }
@@ -693,20 +757,102 @@ impl App {
                         }
                         canvas::banner(&painter, rect, "Scale the drawing — click two points a known distance apart. Esc cancels.", canvas::RED);
                     }
-                    Tool::Select => {
-                        if resp.clicked() {
-                            if let Some(hp) = resp.interact_pointer_pos() {
-                                let w = self.cam.s2w(rect, hp);
-                                self.sel = self.level().rooms.iter().rposition(|r| canvas::point_in_poly(w, &r.pts));
-                            }
+                    Tool::Dimension => {
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.set_tool(Tool::Select);
                         }
-                        let del = ctx.input(|i| i.key_pressed(egui::Key::Delete));
-                        if del && !ctx.wants_keyboard_input() {
-                            if let Some(i) = self.sel.take() {
-                                if i < self.level().rooms.len() {
-                                    self.level_mut().rooms.remove(i);
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                        }
+                        if let (Some(a), Some(sn)) = (self.dim_first, &snap) {
+                            paint_dim(&painter, &self.cam, rect, a, (sn.x, sn.y));
+                        }
+                        if resp.clicked() {
+                            if let Some(sn) = &snap {
+                                match self.dim_first.take() {
+                                    Some(a) if (a.0 - sn.x).abs() + (a.1 - sn.y).abs() > 1e-6 => self.level_mut().dims.push([a, (sn.x, sn.y)]),
+                                    _ => self.dim_first = Some((sn.x, sn.y)),
                                 }
                             }
+                        }
+                        canvas::banner(&painter, rect, "Dimension — click the two points to measure between (they snap). Remove dimensions under Drawings. Esc finishes.", canvas::INK);
+                    }
+                    Tool::MoveDrawing => {
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.set_tool(Tool::Select);
+                        }
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Move);
+                        }
+                        if resp.dragged_by(egui::PointerButton::Primary) {
+                            let d = resp.drag_delta();
+                            let (k, scale) = (self.bg_sel, self.cam.scale);
+                            if let Some(bg) = self.level_mut().bgs.get_mut(k) {
+                                bg.x += d.x as f64 / scale;
+                                bg.y -= d.y as f64 / scale;
+                            }
+                        }
+                        canvas::banner(&painter, rect, "Move drawing — drag the selected drawing (pick it under Drawings). Esc finishes.", canvas::INK);
+                    }
+                    Tool::Select => {
+                        let shift_held = ctx.input(|i| i.modifiers.shift);
+                        let hit = |app: &App, hp: Pos2| {
+                            let w = app.cam.s2w(rect, hp);
+                            app.level().rooms.iter().rposition(|r| canvas::point_in_poly(w, &r.pts))
+                        };
+                        if resp.clicked() {
+                            if let Some(hp) = resp.interact_pointer_pos() {
+                                let h = hit(self, hp);
+                                if shift_held {
+                                    // Shift+click adds a room to the selection or takes it out
+                                    if let Some(i) = h {
+                                        if self.sel == Some(i) {
+                                            self.sel = self.multi.pop();
+                                        } else if let Some(k) = self.multi.iter().position(|x| *x == i) {
+                                            self.multi.remove(k);
+                                        } else if self.sel.is_none() {
+                                            self.sel = Some(i);
+                                        } else {
+                                            self.multi.push(i);
+                                        }
+                                    }
+                                } else {
+                                    self.sel = h;
+                                    self.multi.clear();
+                                }
+                            }
+                        }
+                        // drag a selected room to move every selected room (the move snaps to the grid)
+                        if resp.drag_started_by(egui::PointerButton::Primary) {
+                            if let Some(hp) = resp.interact_pointer_pos() {
+                                let selected = self.selected_rooms();
+                                if hit(self, hp).map(|i| selected.contains(&i)).unwrap_or(false) {
+                                    let start = self.cam.s2w(rect, hp);
+                                    self.drag = Some((start, selected.iter().map(|i| (*i, self.level().rooms[*i].pts.clone())).collect()));
+                                }
+                            }
+                        }
+                        if let (Some((start, orig)), Some(hp)) = (self.drag.clone(), resp.interact_pointer_pos()) {
+                            if resp.dragged_by(egui::PointerButton::Primary) {
+                                let now = self.cam.s2w(rect, hp);
+                                let (dx, dy) = self.snap.grid(now.0 - start.0, now.1 - start.1);
+                                for (i, pts) in orig {
+                                    if let Some(r) = self.level_mut().rooms.get_mut(i) {
+                                        r.pts = pts.iter().map(|p| (p.0 + dx, p.1 + dy)).collect();
+                                    }
+                                }
+                                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                            }
+                        }
+                        if resp.drag_stopped() {
+                            self.drag = None;
+                        }
+                        let (del, dup) = ctx.input(|i| (i.key_pressed(egui::Key::Delete), i.modifiers.command && i.key_pressed(egui::Key::D)));
+                        if del && !ctx.wants_keyboard_input() {
+                            self.delete_selected();
+                        }
+                        if dup && !ctx.wants_keyboard_input() {
+                            self.duplicate_selected();
                         }
                     }
                 }
@@ -769,7 +915,7 @@ impl App {
         let rooms = &self.level().rooms;
         let ld = self.level_loads();
         for (i, r) in rooms.iter().enumerate() {
-            let sel = self.sel == Some(i);
+            let sel = self.sel == Some(i) || self.multi.contains(&i);
             let sp: Vec<Pos2> = r.pts.iter().map(|(x, y)| self.cam.w2s(rect, *x, *y)).collect();
             let fill = match systems::ahu_index_of(&self.ahus, r.id) {
                 _ if sel => ROOM_SEL_FILL,
@@ -818,6 +964,9 @@ impl App {
                 painter.line_segment(seg, Stroke::new(4.0_f32, WINDOW_BLUE));
             }
         }
+        for d in &self.level().dims {
+            paint_dim(painter, &self.cam, rect, d[0], d[1]);
+        }
         // north arrow
         let c = rect.right_top() + Vec2::new(-34.0, 40.0);
         let (dx, dy) = walls::plan_dir(0.0, self.design.north_deg);
@@ -864,7 +1013,7 @@ impl App {
                 }
                 if ui.button("+ Level").clicked() {
                     let n = self.levels.len() + 1;
-                    self.levels.push(Level { id: format!("L{n}"), name: format!("Level {}", n - 1), bgs: vec![], rooms: vec![], buildings: vec![] });
+                    self.levels.push(Level { id: format!("L{n}"), name: format!("Level {}", n - 1), bgs: vec![], rooms: vec![], buildings: vec![], dims: vec![] });
                     self.cur = self.levels.len() - 1;
                     self.sel = None;
                     self.need_fit = true;
@@ -917,6 +1066,12 @@ impl App {
                 self.bg_sel = 0;
             }
 
+            if !self.level().dims.is_empty() {
+                let n = self.level().dims.len();
+                if ui.button(format!("Remove dimensions ({n})")).clicked() {
+                    self.level_mut().dims.clear();
+                }
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 ui.heading("Rooms and loads");
@@ -958,6 +1113,20 @@ impl App {
             if pick.is_some() {
                 self.sel = pick;
             }
+            let n_sel = self.selected_rooms().len();
+            if n_sel > 0 {
+                ui.horizontal(|ui| {
+                    if n_sel > 1 {
+                        ui.label(format!("{n_sel} rooms selected"));
+                    }
+                    if ui.button("Duplicate").on_hover_text("Copy the selected rooms (Ctrl+D). Drag a selected room on the plan to move them; Shift+click selects more.").clicked() {
+                        self.duplicate_selected();
+                    }
+                    if n_sel > 1 && ui.button("Delete selected").clicked() {
+                        self.delete_selected();
+                    }
+                });
+            }
             if let Some(i) = self.sel.filter(|i| *i < self.level().rooms.len()) {
                 ui.separator();
                 let mut delete = false;
@@ -971,6 +1140,31 @@ impl App {
                 let res = self.results();
                 let edge_az: HashMap<usize, f64> = res.walls.get(&room_id).into_iter().flatten().map(|w| (w.edge, w.azimuth)).collect();
                 let room_volume = self.levels[self.cur].rooms[i].area() * self.levels[self.cur].rooms[i].height;
+                // sun and shade check: share of each window in direct sun at the chosen month and hour
+                let (sm, sh) = self.shade_at;
+                let sun = solar::sun(self.location.latitude, self.location.longitude, self.location.tz_hours, solar::design_day(sm), sh as f64);
+                let lit: Vec<f64> = {
+                    let r = &self.levels[self.cur].rooms[i];
+                    let g = calc::room_geom(&self.design, r, res.walls.get(&room_id).map(|w| w.as_slice()).unwrap_or(&[]));
+                    let (north, obs) = (self.design.north_deg, &self.levels[self.cur].buildings);
+                    let mut by_pos: Vec<(f64, f64)> = vec![];
+                    for w in &g.walls {
+                        for x in &w.windows {
+                            by_pos.push((x.centre.0 + x.centre.1 * 1e3, hourly::sunlit_share(&sun, north, w.azimuth, x, obs)));
+                        }
+                    }
+                    let n = r.pts.len();
+                    r.windows
+                        .iter()
+                        .map(|x| {
+                            let (a, b) = (r.pts[x.edge % n], r.pts[(x.edge + 1) % n]);
+                            let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt().max(1e-9);
+                            let c = (a.0 + (b.0 - a.0) / len * x.pos, a.1 + (b.1 - a.1) / len * x.pos);
+                            by_pos.iter().find(|p| (p.0 - (c.0 + c.1 * 1e3)).abs() < 1e-6).map(|p| p.1).unwrap_or(0.0)
+                        })
+                        .collect()
+                };
+                let mut shade_at = self.shade_at;
                 let l = ld[i].clone();
                 let r = &mut self.levels[self.cur].rooms[i];
                 ui.strong("Selected room");
@@ -1116,6 +1310,25 @@ impl App {
                     if let Some(wi) = remove {
                         r.windows.remove(wi);
                     }
+                    egui::CollapsingHeader::new("Sun and shade check").show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("shm").selected_text(climate::MONTHS[shade_at.0]).width(60.0).show_ui(ui, |ui| {
+                                for m in 0..12 {
+                                    ui.selectable_value(&mut shade_at.0, m, climate::MONTHS[m]);
+                                }
+                            });
+                            ui.add(egui::Slider::new(&mut shade_at.1, 5..=19).suffix(":00"));
+                        });
+                        if sun.altitude <= 0.0 {
+                            ui.label("The sun is below the horizon.");
+                        } else {
+                            ui.label(format!("Sun {:.0}° above the horizon, towards {} ({:.0}°)", sun.altitude, compass(sun.azimuth), sun.azimuth));
+                            for (wi, f) in lit.iter().enumerate() {
+                                ui.label(format!("Window {}: {:.0} % in direct sun", wi + 1, f * 100.0));
+                            }
+                        }
+                        ui.label(egui::RichText::new("Counts the overhang, fins, reveal and neighbouring buildings on the 21st of the month.").small().color(Color32::GRAY));
+                    });
                 }
                 ui.add_space(4.0);
                 if l.peak_month > 0 {
@@ -1143,6 +1356,7 @@ impl App {
                 if let Some(z) = new_zone {
                     systems::assign(&mut self.ahus, room_id, z);
                 }
+                self.shade_at = shade_at;
                 if ui.button("Delete room").clicked() {
                     delete = true;
                 }
@@ -1470,6 +1684,26 @@ impl App {
     }
 }
 
+/// A dimension line between two plan points, with end ticks and its length.
+fn paint_dim(painter: &egui::Painter, cam: &Camera, rect: Rect, a: (f64, f64), b: (f64, f64)) {
+    let (pa, pb) = (cam.w2s(rect, a.0, a.1), cam.w2s(rect, b.0, b.1));
+    let col = canvas::INK;
+    painter.line_segment([pa, pb], Stroke::new(1.2_f32, col));
+    let d = pb - pa;
+    if d.length() > 1.0 {
+        let n = Vec2::new(-d.y, d.x).normalized() * 6.0;
+        for p in [pa, pb] {
+            painter.line_segment([p - n, p + n], Stroke::new(1.2_f32, col));
+        }
+    }
+    let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    let mid = pa + d * 0.5;
+    let g = painter.layout_no_wrap(format!("{len:.2} m"), FontId::proportional(11.5), col);
+    let pos = mid - g.size() / 2.0 + Vec2::new(0.0, -10.0);
+    painter.rect_filled(Rect::from_min_size(pos, g.size()).expand(2.0), 2.0, Color32::from_white_alpha(230));
+    painter.galley(pos, g, col);
+}
+
 /// Eight-point compass name of a bearing.
 fn compass(az: f64) -> &'static str {
     ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][((az.rem_euclid(360.0) + 22.5) / 45.0) as usize % 8]
@@ -1556,6 +1790,10 @@ impl eframe::App for App {
                         self.show_table = true;
                         ui.close_menu();
                     }
+                    if ui.button("My constructions (layers)").clicked() {
+                        self.show_layers = true;
+                        ui.close_menu();
+                    }
                 });
                 ui.menu_button("View", |ui| {
                     if ui.button("Load profile graphs").clicked() {
@@ -1605,6 +1843,7 @@ impl eframe::App for App {
         self.profile_window(ctx);
         self.table_window(ctx);
         self.view3d_window(ctx);
+        self.layers_window(ctx);
         self.prune_systems();
         self.calibrate_dialog(ctx);
     }
@@ -1772,5 +2011,28 @@ mod tests {
         assert!(report::pdf(&a).len() < pdf.len() / 3);
         let x = report::xlsx(&a).unwrap();
         assert!(x.starts_with(b"PK") && x.len() > 2000);
+    }
+
+    #[test]
+    fn select_many_duplicate_delete_and_dimensions() {
+        let mut a = two_ahu_project();
+        a.sel = Some(0);
+        a.multi = vec![2, 0, 9]; // a repeat and an index that no longer exists are ignored
+        assert_eq!(a.selected_rooms(), vec![0, 2]);
+        a.duplicate_selected();
+        assert_eq!(a.levels[0].rooms.len(), 6);
+        let copy = &a.levels[0].rooms[4];
+        // the copy is 1 m right and 1 m down, keeps its window, and has a new id
+        assert_eq!(copy.pts[0], (a.levels[0].rooms[0].pts[0].0 + 1.0, a.levels[0].rooms[0].pts[0].1 - 1.0));
+        assert_eq!(copy.windows.len(), 1);
+        assert!(a.levels[0].rooms.iter().filter(|r| r.id == copy.id).count() == 1);
+        assert_eq!(a.selected_rooms(), vec![4, 5]);
+        a.delete_selected();
+        assert_eq!(a.levels[0].rooms.len(), 4);
+        // dimensions are saved with the level
+        a.levels[0].dims.push([(0.0, 0.0), (24.0, 0.0)]);
+        let mut b = App::new();
+        b.apply_file(serde_json::from_str(&serde_json::to_string(&a.to_file()).unwrap()).unwrap());
+        assert_eq!(b.levels[0].dims, vec![[(0.0, 0.0), (24.0, 0.0)]]);
     }
 }

@@ -33,6 +33,8 @@ pub enum AhuOa {
     Fixed(f64),
     /// % of supply air
     PercentSupply(f64),
+    /// the sum of the rooms corrected by the multiple-spaces equation (see [`multiple_spaces`])
+    MultipleSpaces,
 }
 
 /// Treatment of outdoor air before it reaches the coil.
@@ -136,7 +138,7 @@ fn mix(room: Air, oa: Air, fraction: f64) -> Air {
 pub fn coil(i: &CoilInput, spec: CoilSpec, oa: AhuOa, pre: Precondition) -> CoilResult {
     let entering = precondition(pre, i.outdoor, i.outdoor_wb, i.room);
     let oa_at = |v: f64| match oa {
-        AhuOa::FromRooms => i.oa_l_s,
+        AhuOa::FromRooms | AhuOa::MultipleSpaces => i.oa_l_s,
         AhuOa::Fixed(x) => x,
         AhuOa::PercentSupply(p) => v * p / 100.0,
     }
@@ -198,6 +200,8 @@ pub struct RoomAir {
     /// total cooling and heating of the room incl. its outdoor air (W), for unit-per-room systems
     pub cool_total: f64,
     pub heating: f64,
+    /// the room's own outdoor air requirement (L/s)
+    pub oa_l_s: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -215,6 +219,22 @@ pub struct AhuSizing {
     /// cooling capacity to select (W): the coil, or the outdoor unit for heat pumps
     pub cooling: f64,
     pub note: String,
+}
+
+/// Outdoor air for a system serving several rooms from one supply, by the multiple-spaces equation
+/// (as published in ASHRAE Standard 62-1989, equation 6-1): Y = X / (1 + X − Z), where
+/// X = sum of room outdoor air / total supply, Z = the highest room outdoor-air fraction,
+/// and the system needs Y × total supply. `rooms`: (outdoor air L/s, supply air L/s) per room.
+/// [CHECK] AS 1668.2 has its own multiple-enclosure procedure; compare before using for compliance.
+pub fn multiple_spaces(rooms: &[(f64, f64)]) -> f64 {
+    let supply: f64 = rooms.iter().map(|r| r.1).sum();
+    let oa: f64 = rooms.iter().map(|r| r.0).sum();
+    if supply <= 0.0 {
+        return oa;
+    }
+    let x = oa / supply;
+    let z = rooms.iter().filter(|r| r.1 > 0.0).map(|r| (r.0 / r.1).min(1.0)).fold(0.0, f64::max);
+    (x / (1.0 + x - z) * supply).clamp(oa.min(supply), supply)
 }
 
 /// Size an AHU. `block` holds the coincident room loads and the conditions at that hour.
@@ -248,7 +268,16 @@ pub fn size_ahu(s: &AhuSettings, block: &CoilInput, rooms: &[RoomAir]) -> AhuSiz
             out.note = if ok { "100 % outdoor air, no cooling coil. Room humidity is not controlled.".into() } else { "The evaporative cooler cannot reach the room temperature at this design point.".into() };
         }
         SystemType::ConstantVolume | SystemType::Vav { .. } => {
-            let c = coil(block, s.coil, s.oa, s.precondition);
+            let mut s = *s;
+            let mut c = coil(block, s.coil, s.oa, s.precondition);
+            if s.oa == AhuOa::MultipleSpaces {
+                // room supply air from the first pass, then the corrected outdoor air as a fixed quantity
+                let dt0 = (block.room.t - c.supply.t).max(0.5);
+                let pairs: Vec<(f64, f64)> = rooms.iter().map(|r| (r.oa_l_s, r.rsh_peak / (1.2 * dt0))).collect();
+                s.oa = AhuOa::Fixed(multiple_spaces(&pairs));
+                c = coil(block, s.coil, s.oa, s.precondition);
+            }
+            let s = &s;
             let dt = (block.room.t - c.supply.t).max(0.5);
             let min_fraction = match s.system {
                 SystemType::Vav { min_fraction } => min_fraction.clamp(0.0, 1.0),
@@ -356,7 +385,7 @@ mod tests {
 
     fn rooms() -> Vec<RoomAir> {
         // two rooms that peak at different hours: 8 kW and 7 kW of room sensible, 12 kW together
-        vec![RoomAir { id: 1, rsh_peak: 8000.0, cool_total: 11000.0, heating: 3000.0 }, RoomAir { id: 2, rsh_peak: 7000.0, cool_total: 9000.0, heating: 2000.0 }]
+        vec![RoomAir { id: 1, rsh_peak: 8000.0, cool_total: 11000.0, heating: 3000.0, oa_l_s: 120.0 }, RoomAir { id: 2, rsh_peak: 7000.0, cool_total: 9000.0, heating: 2000.0, oa_l_s: 80.0 }]
     }
 
     #[test]
@@ -401,5 +430,21 @@ mod tests {
         dry.room = Air { t: 27.0, w: 12.0 };
         let ev = size_ahu(&AhuSettings { system: SystemType::EvaporativeDirect { effectiveness: 0.8 }, ..Default::default() }, &dry, &rooms());
         assert!(ev.coil.ok && (ev.supply_l_s - 2941.18).abs() < 0.01 && ev.coil.supply.w > 7.2);
+    }
+
+    #[test]
+    fn multiple_spaces_by_hand() {
+        // Two rooms with 500 L/s of supply each, needing 100 and 50 L/s of outdoor air.
+        // X = 150 / 1000 = 0.15, Z = 100 / 500 = 0.2, Y = 0.15 / (1 + 0.15 − 0.2) = 0.15789 → 157.9 L/s
+        assert!((multiple_spaces(&[(100.0, 500.0), (50.0, 500.0)]) - 157.895).abs() < 0.001);
+        // every room at the same fraction: no correction
+        assert!((multiple_spaces(&[(50.0, 500.0), (30.0, 300.0)]) - 80.0).abs() < 1e-9);
+        // never less than the plain sum, never more than the supply
+        assert!(multiple_spaces(&[(400.0, 400.0), (0.0, 600.0)]) <= 1000.0);
+        // in an AHU: boxes 606.06 and 530.30 L/s with 120 and 80 L/s of outdoor air
+        // X = 200 / 1136.36 = 0.176, Z = 120 / 606.06 = 0.198, Y = 0.176 / 0.978 = 0.17996 → 204.5 L/s
+        let s = AhuSettings { system: SystemType::Vav { min_fraction: 0.3 }, oa: AhuOa::MultipleSpaces, ..Default::default() };
+        let a = size_ahu(&s, &block(), &rooms());
+        assert!((a.coil.oa_l_s - 204.5).abs() < 0.1, "{}", a.coil.oa_l_s);
     }
 }

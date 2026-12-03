@@ -155,6 +155,11 @@ fn unobstructed(s: &Sun, north: f64, centre: (f64, f64), along: (f64, f64), widt
     clear / 3.0
 }
 
+/// Share (0–1) of a window in direct sun: its own shading and the neighbouring buildings.
+pub fn sunlit_share(s: &Sun, north: f64, wall_azimuth: f64, x: &crate::loads::WindowIn, obs: &[Obstruction]) -> f64 {
+    solar::sunlit_fraction(s, wall_azimuth, x.width, x.height, &x.shade) * unobstructed(s, north, x.centre, x.along, x.width, x.sill + x.height / 2.0, obs)
+}
+
 pub fn room_hourly(d: &Design, loc: &Location, r: &RoomGeom, obs: &[Obstruction]) -> Hourly {
     let e = d.envelope(r);
     let t = d.space_type(&r.space_type);

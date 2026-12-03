@@ -1,0 +1,63 @@
+name: Build SketchLoads
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pdfium build that matches the pdfium-render feature "pdfium_7881"
+  PDFIUM_URL: https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7881/pdfium-win-x64.tgz
+
+jobs:
+  windows:
+    name: Test and build SketchLoads.exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --release --workspace
+      - name: Build
+        run: cargo build --release -p sketchloads
+      - name: Package (exe + PDF engine)
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path crates/sketchloads/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/SketchLoads.exe dist/
+          Copy-Item README.md dist/
+          New-Item -ItemType Directory -Force pdfium | Out-Null
+          Invoke-WebRequest $env:PDFIUM_URL -OutFile pdfium.tgz
+          tar -xzf pdfium.tgz -C pdfium
+          Copy-Item pdfium/bin/pdfium.dll dist/
+          Copy-Item pdfium/LICENSE dist/PDFIUM-LICENSE.txt -ErrorAction SilentlyContinue
+          Compress-Archive -Path dist/* -DestinationPath "SketchLoads-$ver-portable.zip" -Force
+      - name: Publish a test pre-release (branch pushes)
+        # release files rather than Actions artifacts, so builds don't use the Actions storage quota
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: test-${{ github.ref_name }}
+          name: SketchLoads ${{ env.VERSION }} test build (${{ github.ref_name }})
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          body: Test build of branch ${{ github.ref_name }} (commit ${{ github.sha }}). Not a release.
+          files: SketchLoads-*-portable.zip
+      - name: Publish a release (version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SketchLoads-*-portable.zip

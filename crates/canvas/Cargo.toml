@@ -1,0 +1,12 @@
+[package]
+name = "sketchloads-canvas"
+description = "2D tracing canvas for SketchLoads (camera, grid background, PDF/image underlays, scale calibration, snapping, polygon tracing), taken from SketchFlow"
+version = "0.1.0"
+edition = "2021"
+license = "Proprietary"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+# Same PDF engine and release as SketchFlow (pdfium.dll ships next to the .exe; release chromium/7881)
+pdfium-render = { version = "=0.9.4", default-features = false, features = ["pdfium_7881", "image_025", "thread_safe"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

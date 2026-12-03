@@ -6,6 +6,8 @@
 //! 0.1 m grid, origin cross, grey tool bar, red primary buttons). Rooms are traced as polygons;
 //! areas, perimeters and volumes are shown. The load calculation comes next and stays separate
 //! from the drawing code.
+// parts of the engine API are used only by tests or kept for later screens
+#![allow(dead_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -13,10 +15,38 @@ use serde::{Deserialize, Serialize};
 use sketchloads_canvas::{self as canvas, import, Bg, Camera, Snap, SnapCfg, SnapEdge, SnapPoint, TraceEvent, Tracer, Underlays};
 use std::path::PathBuf;
 
+mod calc;
+mod climate;
+mod coil;
+mod constructions;
+mod hourly;
 mod loads;
-use loads::{Design, Loads, RoomInput};
+mod pdfw;
+mod psychro;
+mod report;
+mod solar;
+mod systems;
+mod ui2;
+mod ui3;
+mod walls;
+use climate::Location;
+use loads::{Design, Loads, OaSpec};
+use solar::{Obstruction, Shade};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::collections::HashMap;
+use systems::{Ahu, Zone};
+
+/// Plan colours per AHU (rooms not on a system keep the default blue-grey).
+const AHU_COLOURS: [(u8, u8, u8); 8] = [(0x17, 0x69, 0xA8), (0x2E, 0x8B, 0x57), (0x8E, 0x44, 0xAD), (0x00, 0x8B, 0x8B), (0xB5, 0x65, 0x1D), (0xC2, 0x18, 0x5B), (0x55, 0x6B, 0x2F), (0x45, 0x5A, 0x64)];
+fn ahu_colour(i: usize) -> Color32 {
+    let (r, g, b) = AHU_COLOURS[i % AHU_COLOURS.len()];
+    Color32::from_rgb(r, g, b)
+}
 
 const ROOM_FILL: Color32 = Color32::from_rgba_premultiplied(3, 12, 18, 28);
+const WINDOW_BLUE: Color32 = Color32::from_rgb(0x29, 0xB6, 0xF6);
+const PARTITION: Color32 = Color32::from_rgb(0xE6, 0x7E, 0x22);
 const ROOM_SEL_FILL: Color32 = Color32::from_rgba_premultiplied(37, 22, 0, 40);
 
 // ---------------------------------------------------------------- model
@@ -41,6 +71,29 @@ struct Room {
     /// people set by hand; None = from the space type
     #[serde(default)]
     people: Option<f64>,
+    /// not air conditioned: no loads, and walls next to it are partitions
+    #[serde(default)]
+    unconditioned: bool,
+    /// windows placed on this room's walls
+    #[serde(default)]
+    windows: Vec<WindowDef>,
+    /// outdoor air set for this room; None = from the space type
+    #[serde(default)]
+    oa: Option<OaSpec>,
+}
+/// A window placed on a room edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct WindowDef {
+    /// room edge (corner `edge` to the next corner)
+    edge: usize,
+    /// distance of the window's centre from the edge's first corner (m)
+    pos: f64,
+    width: f64,
+    height: f64,
+    sill: f64,
+    glazing: String,
+    #[serde(default)]
+    shade: Shade,
 }
 fn yes() -> bool {
     true
@@ -56,6 +109,10 @@ struct Level {
     name: String,
     bgs: Vec<Bg>,
     rooms: Vec<Room>,
+    /// neighbouring buildings that shade this level
+    buildings: Vec<Obstruction>,
+    /// dimension lines drawn on the plan
+    dims: Vec<[(f64, f64); 2]>,
 }
 
 /// A drawing as saved: the same fields SketchFlow saves for `floor.bg`.
@@ -90,6 +147,10 @@ struct LevelFile {
     name: String,
     bgs: Vec<BgFile>,
     rooms: Vec<Room>,
+    #[serde(default)]
+    buildings: Vec<Obstruction>,
+    #[serde(default)]
+    dims: Vec<[(f64, f64); 2]>,
 }
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
@@ -98,6 +159,17 @@ struct ProjectFile {
     next_id: u32,
     #[serde(default)]
     design: Design,
+    /// systems (added in v0.3; older files have none)
+    #[serde(default)]
+    ahus: Vec<Ahu>,
+    /// climate (added in v0.5)
+    #[serde(default)]
+    location: Location,
+    /// project details and the report template (added in v0.11)
+    #[serde(default)]
+    info: report::ProjectInfo,
+    #[serde(default)]
+    report: report::ReportOptions,
     levels: Vec<LevelFile>,
 }
 
@@ -106,6 +178,10 @@ struct ProjectFile {
 enum Tool {
     Select,
     Room,
+    Window,
+    Building,
+    Dimension,
+    MoveDrawing,
     Calibrate,
 }
 
@@ -124,6 +200,25 @@ struct ImportState {
 struct App {
     design: Design,
     show_design: bool,
+    ahus: Vec<Ahu>,
+    show_summary: bool,
+    location: Location,
+    show_method: bool,
+    info: report::ProjectInfo,
+    report: report::ReportOptions,
+    /// AHU whose details window is open
+    ahu_win: Option<u32>,
+    show_report: bool,
+    show_profile: bool,
+    profile_month: Option<usize>,
+    profile_room: bool,
+    show_table: bool,
+    table_all_levels: bool,
+    show_3d: bool,
+    /// 3D view: turn and tilt (radians)
+    view3d: (f32, f32),
+    /// results of the last calculation, with the fingerprint of the inputs they belong to
+    cache: RefCell<Option<(u64, Rc<calc::Results>)>>,
     levels: Vec<Level>,
     cur: usize,
     cam: Camera,
@@ -136,6 +231,15 @@ struct App {
     under: Underlays,
     snap: SnapCfg,
     sel: Option<usize>,
+    /// more selected rooms (Shift+click), besides `sel`
+    multi: Vec<usize>,
+    /// rooms being dragged: where the drag started and each room's corners at that moment
+    drag: Option<((f64, f64), Vec<(usize, Vec<(f64, f64)>)>)>,
+    /// first point of a dimension being drawn
+    dim_first: Option<(f64, f64)>,
+    show_layers: bool,
+    /// month (0-11) and hour for the sun and shade check
+    shade_at: (usize, usize),
     bg_sel: usize,
     next_id: u32,
     toast: Option<(String, f64)>,
@@ -148,7 +252,7 @@ struct App {
 impl App {
     fn new() -> Self {
         App {
-            levels: vec![Level { id: "L1".into(), name: "Ground".into(), bgs: vec![], rooms: vec![] }],
+            levels: vec![Level { id: "L1".into(), name: "Ground".into(), bgs: vec![], rooms: vec![], buildings: vec![], dims: vec![] }],
             cur: 0,
             cam: Camera::default(),
             need_fit: true,
@@ -160,11 +264,32 @@ impl App {
             under: Underlays::default(),
             snap: SnapCfg::default(),
             sel: None,
+            multi: vec![],
+            drag: None,
+            dim_first: None,
+            show_layers: false,
+            shade_at: (11, 15),
             bg_sel: 0,
             next_id: 1,
             toast: None,
             design: Design::default(),
             show_design: false,
+            ahus: vec![],
+            show_summary: false,
+            location: Location::default(),
+            show_method: false,
+            info: report::ProjectInfo::default(),
+            report: report::ReportOptions::default(),
+            ahu_win: None,
+            show_report: false,
+            show_profile: false,
+            profile_month: None,
+            profile_room: false,
+            show_table: false,
+            table_all_levels: false,
+            show_3d: false,
+            view3d: (0.6, 0.9),
+            cache: RefCell::new(None),
             path: None,
             pointer: None,
             pending: None,
@@ -183,6 +308,42 @@ impl App {
         self.tool = t;
         self.tracer.pts.clear();
         self.cal_pts.clear();
+        self.dim_first = None;
+        self.drag = None;
+    }
+
+    /// Indices of every selected room on this level.
+    fn selected_rooms(&self) -> Vec<usize> {
+        let n = self.level().rooms.len();
+        let mut v: Vec<usize> = self.sel.into_iter().chain(self.multi.iter().copied()).filter(|i| *i < n).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+    fn delete_selected(&mut self) {
+        for i in self.selected_rooms().into_iter().rev() {
+            self.level_mut().rooms.remove(i);
+        }
+        self.sel = None;
+        self.multi.clear();
+    }
+    /// Copy the selected rooms 1 m to the right and down, with their windows; the copies become the selection.
+    fn duplicate_selected(&mut self) {
+        let picked = self.selected_rooms();
+        if picked.is_empty() {
+            return;
+        }
+        let mut new = vec![];
+        for i in picked {
+            let mut r = self.level().rooms[i].clone();
+            r.id = self.new_id();
+            r.name = format!("{} copy", r.name);
+            r.pts = r.pts.iter().map(|p| (p.0 + 1.0, p.1 - 1.0)).collect();
+            self.level_mut().rooms.push(r);
+            new.push(self.level().rooms.len() - 1);
+        }
+        self.sel = new.first().copied();
+        self.multi = new.into_iter().skip(1).collect();
     }
 
     /// Corners and walls of the rooms on this level (and the trace in progress) to snap to.
@@ -219,10 +380,14 @@ impl App {
             version: 1,
             next_id: self.next_id,
             design: self.design.clone(),
+            ahus: self.ahus.clone(),
+            location: self.location.clone(),
+            info: self.info.clone(),
+            report: self.report,
             levels: self
                 .levels
                 .iter()
-                .map(|l| LevelFile { id: l.id.clone(), name: l.name.clone(), bgs: l.bgs.iter().map(BgFile::from).collect(), rooms: l.rooms.clone() })
+                .map(|l| LevelFile { id: l.id.clone(), name: l.name.clone(), bgs: l.bgs.iter().map(BgFile::from).collect(), rooms: l.rooms.clone(), buildings: l.buildings.clone(), dims: l.dims.clone() })
                 .collect(),
         }
     }
@@ -245,15 +410,41 @@ impl App {
         let Some(path) = rfd::FileDialog::new().add_filter("SketchLoads project", &["sketchloads"]).pick_file() else { return };
         self.open_path(ctx, path);
     }
+    /// Replace the project with the contents of a project file (which must have a level).
+    fn apply_file(&mut self, f: ProjectFile) {
+        *self = App::new();
+        self.next_id = f.next_id;
+        self.design = f.design;
+        self.ahus = f.ahus;
+        self.location = f.location;
+        self.info = f.info;
+        self.report = f.report;
+        self.levels = f.levels.into_iter().map(|l| Level { id: l.id, name: l.name, bgs: l.bgs.into_iter().map(Bg::from).collect(), rooms: l.rooms, buildings: l.buildings, dims: l.dims }).collect();
+        self.prune_systems();
+    }
+    /// Take deleted rooms off their zones.
+    fn prune_systems(&mut self) {
+        let ids: Vec<u32> = self.levels.iter().flat_map(|l| l.rooms.iter().map(|r| r.id)).collect();
+        systems::prune(&mut self.ahus, &|id| ids.contains(&id));
+    }
+    /// A new id that no room, AHU or zone is using (also safe for files whose counter is behind).
+    fn new_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_id;
+            self.next_id += 1;
+            let used = self.levels.iter().any(|l| l.rooms.iter().any(|r| r.id == id)) || self.ahus.iter().any(|a| a.id == id || a.zones.iter().any(|z| z.id == id));
+            if !used {
+                return id;
+            }
+        }
+    }
+
     /// Open a project file (from File > Open, or a .sketchloads file double-clicked in Windows).
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         let res: Result<ProjectFile, String> = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
         match res {
             Ok(f) if !f.levels.is_empty() => {
-                *self = App::new();
-                self.next_id = f.next_id;
-                self.design = f.design;
-                self.levels = f.levels.into_iter().map(|l| Level { id: l.id, name: l.name, bgs: l.bgs.into_iter().map(Bg::from).collect(), rooms: l.rooms }).collect();
+                self.apply_file(f);
                 self.path = Some(path);
             }
             Ok(_) => self.toast(ctx, "That project has no levels."),
@@ -430,7 +621,11 @@ impl App {
                 for (t, label, tip, enabled) in [
                     (Tool::Select, "Select", "Select and edit rooms", true),
                     (Tool::Room, "Room", "Trace a room: click each corner", true),
+                    (Tool::Window, "Window", "Click an external wall (red) to place a window", true),
+                    (Tool::Building, "Building", "Trace a neighbouring building that shades this one", true),
+                    (Tool::Dimension, "Dimension", "Click two points to draw a dimension", true),
                     (Tool::Calibrate, "Scale drawing", "Click two points a known distance apart", has_bg),
+                    (Tool::MoveDrawing, "Move drawing", "Drag the selected drawing to line it up", has_bg),
                 ] {
                     let on = self.tool == t;
                     let r = ui.add_enabled(enabled, egui::Button::new(label).fill(if on { Color32::from_rgb(0xF2, 0xF4, 0xF6) } else { Color32::WHITE }).stroke(if on { Stroke::new(1.0_f32, canvas::WATER) } else { Stroke::NONE }));
@@ -471,7 +666,9 @@ impl App {
             let shift = ctx.input(|i| i.modifiers.shift);
             let (pts, edges) = self.snap_targets();
             let anchor = match self.tool {
-                Tool::Room => self.tracer.pts.last().copied(),
+                Tool::Room | Tool::Building => self.tracer.pts.last().copied(),
+                Tool::Window | Tool::MoveDrawing => None,
+                Tool::Dimension => self.dim_first,
                 Tool::Calibrate => self.cal_pts.last().copied(),
                 Tool::Select => None,
             };
@@ -480,22 +677,60 @@ impl App {
 
             if self.cal_ask.is_none() && self.import.is_none() {
                 match self.tool {
-                    Tool::Room => {
+                    Tool::Window => {
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.set_tool(Tool::Select);
+                        }
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                        }
+                        if let Some(hp) = resp.hover_pos() {
+                            let w = self.cam.s2w(rect, hp);
+                            let res = self.results();
+                            let hit = calc::nearest_external_wall(&self.level().rooms, &res.walls, w).filter(|h| h.3 * self.cam.scale < 12.0);
+                            if let Some((ri, edge, pos, _)) = hit {
+                                let r = &self.level().rooms[ri];
+                                let n = r.pts.len();
+                                let (a, b) = (r.pts[edge], r.pts[(edge + 1) % n]);
+                                let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+                                let width = 1.8f64.min((len - 0.2).max(0.3));
+                                let pos = pos.clamp(width / 2.0, (len - width / 2.0).max(width / 2.0));
+                                let u = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+                                let (p0, p1) = ((a.0 + u.0 * (pos - width / 2.0), a.1 + u.1 * (pos - width / 2.0)), (a.0 + u.0 * (pos + width / 2.0), a.1 + u.1 * (pos + width / 2.0)));
+                                painter.line_segment([self.cam.w2s(rect, p0.0, p0.1), self.cam.w2s(rect, p1.0, p1.1)], Stroke::new(7.0_f32, WINDOW_BLUE));
+                                if resp.clicked() {
+                                    let glazing = self.design.glazings.first().map(|g| g.name.clone()).unwrap_or_default();
+                                    self.level_mut().rooms[ri].windows.push(WindowDef { edge, pos, width, height: 1.2, sill: 0.9, glazing, shade: Shade::default() });
+                                    self.sel = Some(ri);
+                                }
+                            }
+                        }
+                        canvas::banner(&painter, rect, "Window — click an external wall (red) to place a window. Set its size, glazing and shading under Selected room. Esc finishes.", canvas::WATER);
+                    }
+                    Tool::Room | Tool::Building => {
                         let fmt = |m: f64| format!("{:.2} m", m);
                         let ev = self.tracer.input(ctx, &painter, &self.cam, rect, &resp, snap.as_ref(), canvas::WATER, &fmt);
                         match ev {
                             TraceEvent::Done(p) => {
-                                if p.len() >= 3 && canvas::poly_area(&p) > 1e-4 {
-                                    let id = self.next_id;
-                                    self.next_id += 1;
-                                    self.level_mut().rooms.push(Room { id, name: format!("Room {id}"), pts: p, height: 2.7, space_type: "Office".into(), window_ratio: None, roof_exposed: true, floor_exposed: false, people: None });
+                                if self.tool == Tool::Building {
+                                    if p.len() >= 3 && canvas::poly_area(&p) > 1e-4 {
+                                        let n = self.level().buildings.len() + 1;
+                                        self.level_mut().buildings.push(Obstruction { name: format!("Building {n}"), pts: p, height: 10.0 });
+                                    }
+                                } else if p.len() >= 3 && canvas::poly_area(&p) > 1e-4 {
+                                    let id = self.new_id();
+                                    self.level_mut().rooms.push(Room { id, name: format!("Room {id}"), pts: p, height: 2.7, space_type: "Office".into(), window_ratio: None, roof_exposed: true, floor_exposed: false, people: None, unconditioned: false, windows: vec![], oa: None });
                                     self.sel = Some(self.level().rooms.len() - 1);
                                 }
                             }
                             TraceEvent::Cancelled => self.set_tool(Tool::Select),
                             TraceEvent::None => {}
                         }
+                        if self.tool == Tool::Building {
+                            canvas::banner(&painter, rect, "Neighbouring building — click each corner; Enter or click the first corner to finish. Set its height under Neighbouring buildings. Esc cancels.", Color32::from_rgb(0x45, 0x5A, 0x64));
+                        } else {
                         canvas::banner(&painter, rect, "Room — click each corner (corners and walls snap). Enter, double-click or right-click finishes · click the first corner to close · Backspace removes the last corner · Esc cancels.", canvas::WATER);
+                        }
                     }
                     Tool::Calibrate => {
                         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -522,20 +757,102 @@ impl App {
                         }
                         canvas::banner(&painter, rect, "Scale the drawing — click two points a known distance apart. Esc cancels.", canvas::RED);
                     }
-                    Tool::Select => {
-                        if resp.clicked() {
-                            if let Some(hp) = resp.interact_pointer_pos() {
-                                let w = self.cam.s2w(rect, hp);
-                                self.sel = self.level().rooms.iter().rposition(|r| canvas::point_in_poly(w, &r.pts));
-                            }
+                    Tool::Dimension => {
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.set_tool(Tool::Select);
                         }
-                        let del = ctx.input(|i| i.key_pressed(egui::Key::Delete));
-                        if del && !ctx.wants_keyboard_input() {
-                            if let Some(i) = self.sel.take() {
-                                if i < self.level().rooms.len() {
-                                    self.level_mut().rooms.remove(i);
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                        }
+                        if let (Some(a), Some(sn)) = (self.dim_first, &snap) {
+                            paint_dim(&painter, &self.cam, rect, a, (sn.x, sn.y));
+                        }
+                        if resp.clicked() {
+                            if let Some(sn) = &snap {
+                                match self.dim_first.take() {
+                                    Some(a) if (a.0 - sn.x).abs() + (a.1 - sn.y).abs() > 1e-6 => self.level_mut().dims.push([a, (sn.x, sn.y)]),
+                                    _ => self.dim_first = Some((sn.x, sn.y)),
                                 }
                             }
+                        }
+                        canvas::banner(&painter, rect, "Dimension — click the two points to measure between (they snap). Remove dimensions under Drawings. Esc finishes.", canvas::INK);
+                    }
+                    Tool::MoveDrawing => {
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.set_tool(Tool::Select);
+                        }
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Move);
+                        }
+                        if resp.dragged_by(egui::PointerButton::Primary) {
+                            let d = resp.drag_delta();
+                            let (k, scale) = (self.bg_sel, self.cam.scale);
+                            if let Some(bg) = self.level_mut().bgs.get_mut(k) {
+                                bg.x += d.x as f64 / scale;
+                                bg.y -= d.y as f64 / scale;
+                            }
+                        }
+                        canvas::banner(&painter, rect, "Move drawing — drag the selected drawing (pick it under Drawings). Esc finishes.", canvas::INK);
+                    }
+                    Tool::Select => {
+                        let shift_held = ctx.input(|i| i.modifiers.shift);
+                        let hit = |app: &App, hp: Pos2| {
+                            let w = app.cam.s2w(rect, hp);
+                            app.level().rooms.iter().rposition(|r| canvas::point_in_poly(w, &r.pts))
+                        };
+                        if resp.clicked() {
+                            if let Some(hp) = resp.interact_pointer_pos() {
+                                let h = hit(self, hp);
+                                if shift_held {
+                                    // Shift+click adds a room to the selection or takes it out
+                                    if let Some(i) = h {
+                                        if self.sel == Some(i) {
+                                            self.sel = self.multi.pop();
+                                        } else if let Some(k) = self.multi.iter().position(|x| *x == i) {
+                                            self.multi.remove(k);
+                                        } else if self.sel.is_none() {
+                                            self.sel = Some(i);
+                                        } else {
+                                            self.multi.push(i);
+                                        }
+                                    }
+                                } else {
+                                    self.sel = h;
+                                    self.multi.clear();
+                                }
+                            }
+                        }
+                        // drag a selected room to move every selected room (the move snaps to the grid)
+                        if resp.drag_started_by(egui::PointerButton::Primary) {
+                            if let Some(hp) = resp.interact_pointer_pos() {
+                                let selected = self.selected_rooms();
+                                if hit(self, hp).map(|i| selected.contains(&i)).unwrap_or(false) {
+                                    let start = self.cam.s2w(rect, hp);
+                                    self.drag = Some((start, selected.iter().map(|i| (*i, self.level().rooms[*i].pts.clone())).collect()));
+                                }
+                            }
+                        }
+                        if let (Some((start, orig)), Some(hp)) = (self.drag.clone(), resp.interact_pointer_pos()) {
+                            if resp.dragged_by(egui::PointerButton::Primary) {
+                                let now = self.cam.s2w(rect, hp);
+                                let (dx, dy) = self.snap.grid(now.0 - start.0, now.1 - start.1);
+                                for (i, pts) in orig {
+                                    if let Some(r) = self.level_mut().rooms.get_mut(i) {
+                                        r.pts = pts.iter().map(|p| (p.0 + dx, p.1 + dy)).collect();
+                                    }
+                                }
+                                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                            }
+                        }
+                        if resp.drag_stopped() {
+                            self.drag = None;
+                        }
+                        let (del, dup) = ctx.input(|i| (i.key_pressed(egui::Key::Delete), i.modifiers.command && i.key_pressed(egui::Key::D)));
+                        if del && !ctx.wants_keyboard_input() {
+                            self.delete_selected();
+                        }
+                        if dup && !ctx.wants_keyboard_input() {
+                            self.duplicate_selected();
                         }
                     }
                 }
@@ -566,47 +883,107 @@ impl App {
     }
 
     /// The loads of every room on the current level (walls shared with another room are inside walls).
+    /// Results for the whole project. Recalculated only when an input has changed.
+    fn results(&self) -> Rc<calc::Results> {
+        use std::hash::{Hash, Hasher};
+        let rooms: Vec<(&Vec<Room>, &Vec<Obstruction>)> = self.levels.iter().map(|l| (&l.rooms, &l.buildings)).collect();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&(&self.design, &self.location, &rooms)).unwrap_or_default().hash(&mut h);
+        let key = h.finish();
+        if let Some((k, r)) = self.cache.borrow().as_ref() {
+            if *k == key {
+                return r.clone();
+            }
+        }
+        let r = Rc::new(calc::compute(&self.design, &self.location, &self.levels));
+        *self.cache.borrow_mut() = Some((key, r.clone()));
+        r
+    }
     fn level_loads(&self) -> Vec<Loads> {
-        let rooms = &self.level().rooms;
-        (0..rooms.len())
-            .map(|i| {
-                let r = &rooms[i];
-                let others: Vec<&[(f64, f64)]> = rooms.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| o.pts.as_slice()).collect();
-                self.design.room_loads(&RoomInput {
-                    area: r.area(),
-                    height: r.height,
-                    ext_wall_len: loads::external_length(&r.pts, &others),
-                    space_type: r.space_type.clone(),
-                    window_ratio: r.window_ratio,
-                    roof_exposed: r.roof_exposed,
-                    floor_exposed: r.floor_exposed,
-                    people: r.people,
-                })
-            })
-            .collect()
+        self.loads_on(self.cur)
+    }
+    /// Loads of every room in the project, by room id.
+    fn all_room_loads(&self) -> HashMap<u32, Loads> {
+        self.results().loads.clone()
+    }
+    fn loads_on(&self, li: usize) -> Vec<Loads> {
+        let res = self.results();
+        self.levels[li].rooms.iter().map(|r| res.loads.get(&r.id).cloned().unwrap_or_default()).collect()
     }
 
     fn paint_rooms(&self, painter: &egui::Painter, rect: Rect) {
         let rooms = &self.level().rooms;
         let ld = self.level_loads();
         for (i, r) in rooms.iter().enumerate() {
-            let sel = self.sel == Some(i);
+            let sel = self.sel == Some(i) || self.multi.contains(&i);
             let sp: Vec<Pos2> = r.pts.iter().map(|(x, y)| self.cam.w2s(rect, *x, *y)).collect();
-            fill_polygon(painter, &sp, if sel { ROOM_SEL_FILL } else { ROOM_FILL });
+            let fill = match systems::ahu_index_of(&self.ahus, r.id) {
+                _ if sel => ROOM_SEL_FILL,
+                _ if r.unconditioned => Color32::from_rgba_unmultiplied(0x60, 0x60, 0x60, 30),
+                Some(ai) => {
+                    let c = ahu_colour(ai);
+                    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 46)
+                }
+                None => ROOM_FILL,
+            };
+            fill_polygon(painter, &sp, fill);
             let col = if sel { canvas::SELECT } else { canvas::WATER };
             painter.add(egui::Shape::closed_line(sp.clone(), Stroke::new(if sel { 2.5_f32 } else { 1.5_f32 }, col)));
         }
-        // external walls, drawn heavier in red
-        for (i, r) in rooms.iter().enumerate() {
-            let others: Vec<&[(f64, f64)]> = rooms.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| o.pts.as_slice()).collect();
-            for (p, q) in loads::external_pieces(&r.pts, &others, 0.05).into_iter().flatten() {
-                painter.line_segment([self.cam.w2s(rect, p.0, p.1), self.cam.w2s(rect, q.0, q.1)], Stroke::new(3.5_f32, canvas::RED.gamma_multiply(0.8)));
+        // neighbouring buildings
+        for b in &self.level().buildings {
+            let sp: Vec<Pos2> = b.pts.iter().map(|(x, y)| self.cam.w2s(rect, *x, *y)).collect();
+            fill_polygon(painter, &sp, Color32::from_rgba_unmultiplied(0x45, 0x5A, 0x64, 70));
+            painter.add(egui::Shape::closed_line(sp, Stroke::new(1.5_f32, Color32::from_rgb(0x45, 0x5A, 0x64))));
+            let (cx, cy) = canvas::poly_centroid(&b.pts);
+            painter.text(self.cam.w2s(rect, cx, cy), Align2::CENTER_CENTER, format!("{} · {:.0} m high", b.name, b.height), FontId::proportional(11.0), canvas::INK);
+        }
+        // walls: external heavier in red, next to unconditioned rooms dashed orange; then the windows
+        let res = self.results();
+        for r in rooms.iter().filter(|r| !r.unconditioned) {
+            for w in res.walls.get(&r.id).into_iter().flatten() {
+                let seg = [self.cam.w2s(rect, w.a.0, w.a.1), self.cam.w2s(rect, w.b.0, w.b.1)];
+                match w.kind {
+                    walls::WallKind::External => {
+                        painter.line_segment(seg, Stroke::new(3.5_f32, canvas::RED.gamma_multiply(0.8)));
+                    }
+                    walls::WallKind::Partition => {
+                        painter.add(egui::Shape::dashed_line(&seg, Stroke::new(3.0_f32, PARTITION), 8.0, 5.0));
+                    }
+                    walls::WallKind::Internal => {}
+                }
+            }
+            let n = r.pts.len();
+            for x in &r.windows {
+                let (a, b) = (r.pts[x.edge % n], r.pts[(x.edge + 1) % n]);
+                let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt().max(1e-9);
+                let u = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+                let (p0, p1) = ((a.0 + u.0 * (x.pos - x.width / 2.0), a.1 + u.1 * (x.pos - x.width / 2.0)), (a.0 + u.0 * (x.pos + x.width / 2.0), a.1 + u.1 * (x.pos + x.width / 2.0)));
+                let seg = [self.cam.w2s(rect, p0.0, p0.1), self.cam.w2s(rect, p1.0, p1.1)];
+                painter.line_segment(seg, Stroke::new(7.0_f32, Color32::WHITE));
+                painter.line_segment(seg, Stroke::new(4.0_f32, WINDOW_BLUE));
             }
         }
+        for d in &self.level().dims {
+            paint_dim(painter, &self.cam, rect, d[0], d[1]);
+        }
+        // north arrow
+        let c = rect.right_top() + Vec2::new(-34.0, 40.0);
+        let (dx, dy) = walls::plan_dir(0.0, self.design.north_deg);
+        let d = Vec2::new(dx as f32, -dy as f32);
+        let side = Vec2::new(-d.y, d.x);
+        painter.circle(c, 20.0, Color32::from_white_alpha(220), Stroke::new(1.0_f32, canvas::BAR_LINE));
+        painter.add(egui::Shape::convex_polygon(vec![c + d * 15.0, c - d * 9.0 + side * 7.0, c - d * 4.0, c - d * 9.0 - side * 7.0], canvas::INK, Stroke::NONE));
+        painter.text(c + d * 26.0, Align2::CENTER_CENTER, "N", FontId::proportional(11.0), canvas::INK);
         for (i, r) in rooms.iter().enumerate() {
             let (cx, cy) = canvas::poly_centroid(&r.pts);
             let c = self.cam.w2s(rect, cx, cy);
             let l = &ld[i];
+            if r.unconditioned {
+                painter.text(c, Align2::CENTER_BOTTOM, &r.name, FontId::proportional(12.0), canvas::INK);
+                painter.text(c, Align2::CENTER_TOP, "unconditioned", FontId::proportional(11.0), Color32::DARK_GRAY);
+                continue;
+            }
             painter.text(c + Vec2::new(0.0, -8.0), Align2::CENTER_BOTTOM, &r.name, FontId::proportional(12.0), canvas::INK);
             painter.text(c + Vec2::new(0.0, -8.0), Align2::CENTER_TOP, format!("{:.1} m²", r.area()), FontId::proportional(11.0), Color32::DARK_GRAY);
             painter.text(c + Vec2::new(0.0, 7.0), Align2::CENTER_TOP, format!("H {:.1} kW · C {:.1} kW", l.heating / 1000.0, l.cool_total() / 1000.0), FontId::proportional(11.0), canvas::RED);
@@ -636,7 +1013,7 @@ impl App {
                 }
                 if ui.button("+ Level").clicked() {
                     let n = self.levels.len() + 1;
-                    self.levels.push(Level { id: format!("L{n}"), name: format!("Level {}", n - 1), bgs: vec![], rooms: vec![] });
+                    self.levels.push(Level { id: format!("L{n}"), name: format!("Level {}", n - 1), bgs: vec![], rooms: vec![], buildings: vec![], dims: vec![] });
                     self.cur = self.levels.len() - 1;
                     self.sel = None;
                     self.need_fit = true;
@@ -689,6 +1066,12 @@ impl App {
                 self.bg_sel = 0;
             }
 
+            if !self.level().dims.is_empty() {
+                let n = self.level().dims.len();
+                if ui.button(format!("Remove dimensions ({n})")).clicked() {
+                    self.level_mut().dims.clear();
+                }
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 ui.heading("Rooms and loads");
@@ -730,11 +1113,58 @@ impl App {
             if pick.is_some() {
                 self.sel = pick;
             }
+            let n_sel = self.selected_rooms().len();
+            if n_sel > 0 {
+                ui.horizontal(|ui| {
+                    if n_sel > 1 {
+                        ui.label(format!("{n_sel} rooms selected"));
+                    }
+                    if ui.button("Duplicate").on_hover_text("Copy the selected rooms (Ctrl+D). Drag a selected room on the plan to move them; Shift+click selects more.").clicked() {
+                        self.duplicate_selected();
+                    }
+                    if n_sel > 1 && ui.button("Delete selected").clicked() {
+                        self.delete_selected();
+                    }
+                });
+            }
             if let Some(i) = self.sel.filter(|i| *i < self.level().rooms.len()) {
                 ui.separator();
                 let mut delete = false;
                 let types: Vec<String> = self.design.types.iter().map(|t| t.name.clone()).collect();
                 let wr_default = self.design.window_ratio;
+                let zone_opts = systems::zone_options(&self.ahus);
+                let room_id = self.levels[self.cur].rooms[i].id;
+                let cur_zone = systems::zone_of(&self.ahus, room_id);
+                let mut new_zone: Option<Option<(u32, u32)>> = None;
+                let glz: Vec<String> = self.design.glazings.iter().map(|g| g.name.clone()).collect();
+                let res = self.results();
+                let edge_az: HashMap<usize, f64> = res.walls.get(&room_id).into_iter().flatten().map(|w| (w.edge, w.azimuth)).collect();
+                let room_volume = self.levels[self.cur].rooms[i].area() * self.levels[self.cur].rooms[i].height;
+                // sun and shade check: share of each window in direct sun at the chosen month and hour
+                let (sm, sh) = self.shade_at;
+                let sun = solar::sun(self.location.latitude, self.location.longitude, self.location.tz_hours, solar::design_day(sm), sh as f64);
+                let lit: Vec<f64> = {
+                    let r = &self.levels[self.cur].rooms[i];
+                    let g = calc::room_geom(&self.design, r, res.walls.get(&room_id).map(|w| w.as_slice()).unwrap_or(&[]));
+                    let (north, obs) = (self.design.north_deg, &self.levels[self.cur].buildings);
+                    let mut by_pos: Vec<(f64, f64)> = vec![];
+                    for w in &g.walls {
+                        for x in &w.windows {
+                            by_pos.push((x.centre.0 + x.centre.1 * 1e3, hourly::sunlit_share(&sun, north, w.azimuth, x, obs)));
+                        }
+                    }
+                    let n = r.pts.len();
+                    r.windows
+                        .iter()
+                        .map(|x| {
+                            let (a, b) = (r.pts[x.edge % n], r.pts[(x.edge + 1) % n]);
+                            let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt().max(1e-9);
+                            let c = (a.0 + (b.0 - a.0) / len * x.pos, a.1 + (b.1 - a.1) / len * x.pos);
+                            by_pos.iter().find(|p| (p.0 - (c.0 + c.1 * 1e3)).abs() < 1e-6).map(|p| p.1).unwrap_or(0.0)
+                        })
+                        .collect()
+                };
+                let mut shade_at = self.shade_at;
                 let l = ld[i].clone();
                 let r = &mut self.levels[self.cur].rooms[i];
                 ui.strong("Selected room");
@@ -754,6 +1184,22 @@ impl App {
                     ui.end_row();
                     ui.label("Area · volume");
                     ui.label(format!("{:.2} m² · {:.1} m³", r.area(), r.area() * r.height));
+                    ui.end_row();
+                    ui.label("Zone");
+                    let cur_name = cur_zone.and_then(|c| zone_opts.iter().find(|o| (o.0, o.1) == c)).map(|o| o.2.clone()).unwrap_or_else(|| "Not on a system".into());
+                    egui::ComboBox::from_id_salt("rzone").selected_text(cur_name).show_ui(ui, |ui| {
+                        if ui.selectable_label(cur_zone.is_none(), "Not on a system").clicked() {
+                            new_zone = Some(None);
+                        }
+                        for (aid, zid, name) in &zone_opts {
+                            if ui.selectable_label(cur_zone == Some((*aid, *zid)), name).clicked() {
+                                new_zone = Some(Some((*aid, *zid)));
+                            }
+                        }
+                        if zone_opts.is_empty() {
+                            ui.label(egui::RichText::new("Add an AHU under Systems first.").small().color(Color32::GRAY));
+                        }
+                    });
                     ui.end_row();
                     ui.label("Windows");
                     ui.horizontal(|ui| {
@@ -790,8 +1236,104 @@ impl App {
                         ui.checkbox(&mut r.floor_exposed, "floor");
                     });
                     ui.end_row();
+                    ui.label("Outdoor air").on_hover_text("Ventilation for this room. By default it comes from the space type (L/s per person and per m²).");
+                    ui.horizontal(|ui| {
+                        let cur = match r.oa {
+                            None => "Space type",
+                            Some(OaSpec::Ach(_)) => "Air changes",
+                            Some(OaSpec::Fixed(_)) => "Fixed L/s",
+                        };
+                        egui::ComboBox::from_id_salt("roa").selected_text(cur).width(90.0).show_ui(ui, |ui| {
+                            if ui.selectable_label(r.oa.is_none(), "Space type").clicked() {
+                                r.oa = None;
+                            }
+                            if ui.selectable_label(matches!(r.oa, Some(OaSpec::Ach(_))), "Air changes").clicked() {
+                                r.oa = Some(OaSpec::Ach(2.0));
+                            }
+                            if ui.selectable_label(matches!(r.oa, Some(OaSpec::Fixed(_))), "Fixed L/s").clicked() {
+                                r.oa = Some(OaSpec::Fixed((l.vent_l_s).round()));
+                            }
+                        });
+                        match r.oa.as_mut() {
+                            Some(OaSpec::Ach(v)) => {
+                                ui.add(egui::DragValue::new(v).speed(0.1).range(0.0..=100.0).suffix(" ACH"));
+                                ui.label(egui::RichText::new(format!("{:.0} L/s", *v * room_volume / 3.6)).small().color(Color32::GRAY));
+                            }
+                            Some(OaSpec::Fixed(v)) => {
+                                ui.add(egui::DragValue::new(v).speed(1.0).range(0.0..=100000.0).suffix(" L/s"));
+                            }
+                            None => {
+                                ui.label(format!("{:.0} L/s", l.vent_l_s));
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Conditioned");
+                    let mut cond = !r.unconditioned;
+                    if ui.checkbox(&mut cond, "air conditioned").on_hover_text("Untick for a room with no air conditioning. It gets no loads, and walls between it and conditioned rooms count as partitions.").changed() {
+                        r.unconditioned = !cond;
+                    }
+                    ui.end_row();
                 });
+                if !r.windows.is_empty() {
+                    ui.add_space(4.0);
+                    ui.strong(format!("Windows ({})", r.windows.len()));
+                    let mut remove = None;
+                    for (wi, w) in r.windows.iter_mut().enumerate() {
+                        ui.push_id(("win", wi), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}. {}", wi + 1, edge_az.get(&w.edge).map(|a| compass(*a)).unwrap_or("?")));
+                                ui.add(egui::DragValue::new(&mut w.width).speed(0.05).range(0.1..=100.0).prefix("W ").suffix(" m")).on_hover_text("Width");
+                                ui.add(egui::DragValue::new(&mut w.height).speed(0.05).range(0.1..=30.0).prefix("H ").suffix(" m")).on_hover_text("Height");
+                                ui.add(egui::DragValue::new(&mut w.sill).speed(0.05).range(0.0..=30.0).prefix("sill ").suffix(" m")).on_hover_text("Sill height above the floor");
+                                if ui.small_button("Remove").clicked() {
+                                    remove = Some(wi);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_space(16.0);
+                                egui::ComboBox::from_id_salt("glz").selected_text(w.glazing.clone()).width(110.0).show_ui(ui, |ui| {
+                                    for g in &glz {
+                                        ui.selectable_value(&mut w.glazing, g.clone(), g);
+                                    }
+                                });
+                                ui.add(egui::DragValue::new(&mut w.shade.overhang_depth).speed(0.05).range(0.0..=10.0).prefix("overhang ").suffix(" m")).on_hover_text("How far the overhang projects from the wall");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_space(16.0);
+                                ui.add(egui::DragValue::new(&mut w.shade.overhang_gap).speed(0.05).range(0.0..=10.0).prefix("above head ").suffix(" m")).on_hover_text("Height of the overhang above the window head");
+                                ui.add(egui::DragValue::new(&mut w.shade.fin_depth).speed(0.05).range(0.0..=10.0).prefix("fins ").suffix(" m")).on_hover_text("How far the side fins project");
+                                ui.add(egui::DragValue::new(&mut w.shade.reveal).speed(0.01).range(0.0..=2.0).prefix("reveal ").suffix(" m")).on_hover_text("How far the glass is set back from the wall face");
+                            });
+                        });
+                    }
+                    if let Some(wi) = remove {
+                        r.windows.remove(wi);
+                    }
+                    egui::CollapsingHeader::new("Sun and shade check").show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("shm").selected_text(climate::MONTHS[shade_at.0]).width(60.0).show_ui(ui, |ui| {
+                                for m in 0..12 {
+                                    ui.selectable_value(&mut shade_at.0, m, climate::MONTHS[m]);
+                                }
+                            });
+                            ui.add(egui::Slider::new(&mut shade_at.1, 5..=19).suffix(":00"));
+                        });
+                        if sun.altitude <= 0.0 {
+                            ui.label("The sun is below the horizon.");
+                        } else {
+                            ui.label(format!("Sun {:.0}° above the horizon, towards {} ({:.0}°)", sun.altitude, compass(sun.azimuth), sun.azimuth));
+                            for (wi, f) in lit.iter().enumerate() {
+                                ui.label(format!("Window {}: {:.0} % in direct sun", wi + 1, f * 100.0));
+                            }
+                        }
+                        ui.label(egui::RichText::new("Counts the overhang, fins, reveal and neighbouring buildings on the 21st of the month.").small().color(Color32::GRAY));
+                    });
+                }
                 ui.add_space(4.0);
+                if l.peak_month > 0 {
+                    ui.label(egui::RichText::new(format!("Cooling peak: {}", calc::when(l.peak_month as usize - 1, l.peak_hour as usize))).color(canvas::INK));
+                }
                 egui::CollapsingHeader::new(format!("Loads: heating {:.2} kW · cooling {:.2} kW", l.heating / 1000.0, l.cool_total() / 1000.0)).default_open(true).show(ui, |ui| {
                     egui::Grid::new("brk").striped(true).num_columns(2).show(ui, |ui| {
                         let mut row = |a: &str, w: f64| {
@@ -811,6 +1353,10 @@ impl App {
                     });
                     ui.label(egui::RichText::new(format!("External wall {:.1} m² + glass {:.1} m² · outdoor air {:.0} L/s · margins included", l.wall_area, l.window_area, l.oa_l_s)).small().color(Color32::GRAY));
                 });
+                if let Some(z) = new_zone {
+                    systems::assign(&mut self.ahus, room_id, z);
+                }
+                self.shade_at = shade_at;
                 if ui.button("Delete room").clicked() {
                     delete = true;
                 }
@@ -819,10 +1365,235 @@ impl App {
                     self.sel = None;
                 }
             }
+            self.systems_section(ui);
+            self.buildings_section(ui);
             ui.separator();
-            ui.label(egui::RichText::new("Preliminary peak loads (steady state). Check the design data for each project. The hourly RTS method comes next.").small().color(Color32::GRAY));
+            ui.label(egui::RichText::new(if self.design.method == loads::Method::Hourly { "Hourly method: a design day in each month, with thermal storage. Check the climate and design data for each project." } else { "Quick estimate: one steady-state peak. Check the design data for each project." }).small().color(Color32::GRAY));
           });
         });
+    }
+
+    // ------------------------------------------------------------ systems (AHU > zone > room)
+    fn systems_section(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        let mut add_ahu = false;
+        ui.horizontal(|ui| {
+            ui.heading("Systems");
+            add_ahu = ui.button("+ AHU").clicked();
+            if ui.button("Summary…").clicked() {
+                self.show_summary = true;
+            }
+        });
+        if add_ahu {
+            let (aid, zid) = (self.new_id(), self.new_id());
+            let n = self.ahus.len() + 1;
+            self.ahus.push(Ahu { id: aid, name: format!("AHU-{n}"), zones: vec![Zone { id: zid, name: "Zone 1".into(), room_ids: vec![] }], ..Default::default() });
+        }
+        if self.ahus.is_empty() {
+            ui.label(egui::RichText::new("No systems yet. Add an AHU, then put each room in a zone.").color(Color32::GRAY));
+            return;
+        }
+        let res = self.results();
+        let totals = systems::subtotals(&self.ahus, &res.loads);
+        let co = calc::coincident(&self.design, &self.ahus, &res.profiles);
+        let kw = |l: &Loads, peak: Option<calc::Peak>| match peak {
+            Some((w, m, h)) if l.cool_total() > 0.0 => format!("H {:.1} · C {:.1} kW ({})", l.heating / 1000.0, w / 1000.0, calc::when(m, h)),
+            _ => format!("H {:.1} · C {:.1} kW", l.heating / 1000.0, l.cool_total() / 1000.0),
+        };
+        let (mut add_zone, mut del_ahu, mut del_zone) = (None, None, None);
+        let mut open_ahu = None;
+        for (ai, a) in self.ahus.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                ui.painter().rect_filled(r, 2.0, ahu_colour(ai));
+                ui.add(egui::TextEdit::singleline(&mut a.name).desired_width(90.0));
+                ui.label(egui::RichText::new(kw(&totals[ai].total, co.as_ref().map(|c| c.ahus[ai].0))).strong());
+                if ui.small_button("Details").on_hover_text("System type, coil, air quantities and the psychrometric chart").clicked() {
+                    open_ahu = Some(a.id);
+                }
+            });
+            for (zi, z) in a.zones.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    ui.add(egui::TextEdit::singleline(&mut z.name).desired_width(82.0));
+                    ui.label(format!("{} rooms · {}", z.room_ids.len(), kw(&totals[ai].zones[zi], co.as_ref().map(|c| c.ahus[ai].1[zi]))));
+                    if ui.small_button("Remove").on_hover_text("Remove this zone. Its rooms come off the system.").clicked() {
+                        del_zone = Some((ai, zi));
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                if ui.small_button("+ Zone").clicked() {
+                    add_zone = Some(ai);
+                }
+                if ui.small_button("Remove AHU").on_hover_text("Remove this AHU and its zones. Its rooms come off the system.").clicked() {
+                    del_ahu = Some(ai);
+                }
+            });
+        }
+        if open_ahu.is_some() {
+            self.ahu_win = open_ahu;
+        }
+        for (name, cool, heat) in calc::circuits(&self.design, &self.location, &self.ahus, &res) {
+            ui.label(format!("Circuit {name}: cooling {:.1} kW · heating {:.1} kW", cool / 1000.0, heat / 1000.0));
+        }
+        if let Some(ai) = add_zone {
+            let id = self.new_id();
+            let n = self.ahus[ai].zones.len() + 1;
+            self.ahus[ai].zones.push(Zone { id, name: format!("Zone {n}"), room_ids: vec![] });
+        }
+        if let Some((ai, zi)) = del_zone {
+            self.ahus[ai].zones.remove(zi);
+        }
+        if let Some(ai) = del_ahu {
+            self.ahus.remove(ai);
+        }
+        if let Some(c) = &co {
+            ui.label(egui::RichText::new(format!("Whole building: {:.1} kW at {}", c.plant.0 / 1000.0, calc::when(c.plant.1, c.plant.2))).strong().color(canvas::INK));
+            if (c.plant_diversified.0 - c.plant.0).abs() > 0.5 {
+                ui.label(format!("With plant diversity: {:.1} kW", c.plant_diversified.0 / 1000.0));
+            }
+            ui.label(egui::RichText::new("Cooling for AHUs and zones is the coincident peak (all their rooms at the same hour). Put a room in a zone from Selected room > Zone.").small().color(Color32::GRAY));
+        } else {
+            ui.label(egui::RichText::new("AHU and zone figures are sums of room peaks. Put a room in a zone from Selected room > Zone.").small().color(Color32::GRAY));
+        }
+    }
+
+    /// Select a room anywhere in the project (switches level if needed).
+    fn select_room(&mut self, room_id: u32) {
+        for (li, l) in self.levels.iter().enumerate() {
+            if let Some(ri) = l.rooms.iter().position(|r| r.id == room_id) {
+                if li != self.cur {
+                    self.cur = li;
+                    self.bg_sel = 0;
+                    self.need_fit = true;
+                }
+                self.set_tool(Tool::Select);
+                self.sel = Some(ri);
+                return;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ project summary
+    fn summary_window(&mut self, ctx: &egui::Context) {
+        if !self.show_summary {
+            return;
+        }
+        let all = self.all_room_loads();
+        let totals = systems::subtotals(&self.ahus, &all);
+        let co = calc::coincident(&self.design, &self.ahus, &self.results().profiles);
+        // per room: (name, level, area, problems)
+        let mut info: HashMap<u32, (String, String, f64, Vec<&'static str>)> = HashMap::new();
+        let mut order: Vec<u32> = vec![];
+        for l in &self.levels {
+            for r in &l.rooms {
+                let p = if r.unconditioned { vec![] } else { systems::room_problems(r.area(), r.height, self.design.space_type(&r.space_type).is_some(), systems::zone_of(&self.ahus, r.id).is_some()) };
+                info.insert(r.id, (r.name.clone(), l.name.clone(), r.area(), p));
+                order.push(r.id);
+            }
+        }
+        let ok = Color32::from_rgb(0x2E, 0x7D, 0x32);
+        let mut pick = None;
+        let mut pick_ahu = None;
+        let mut pick_zone = None;
+        let mut open = true;
+        egui::Window::new("Project summary").open(&mut open).default_width(640.0).default_height(520.0).show(ctx, |ui| {
+            let n_bad = info.values().filter(|i| !i.3.is_empty()).count();
+            if order.is_empty() {
+                ui.label("No rooms yet. Trace rooms on the plan first.");
+            } else if n_bad == 0 {
+                ui.colored_label(ok, "All rooms are valid. The calculation is ready.");
+            } else {
+                ui.colored_label(canvas::RED, format!("{n_bad} of {} rooms need attention. Click a room to go to it.", order.len()));
+            }
+            ui.label(egui::RichText::new(if co.is_some() { "AHU and zone cooling is the coincident peak; heating is the sum of rooms." } else { "AHU and zone loads are sums of room peaks." }).small().color(Color32::GRAY));
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("summary").striped(true).num_columns(6).spacing([14.0, 5.0]).show(ui, |ui| {
+                    for h in ["Item", "Level", "Area m²", "Heat kW", "Cool kW", "Inputs"] {
+                        ui.strong(h);
+                    }
+                    ui.end_row();
+                    let status = |ui: &mut egui::Ui, p: &[&str]| {
+                        if p.is_empty() {
+                            ui.colored_label(ok, "OK");
+                        } else {
+                            ui.colored_label(canvas::RED, format!("Check: {}", p.join(", ")));
+                        }
+                    };
+                    let mut room_row = |ui: &mut egui::Ui, id: u32, indent: &str| {
+                        let Some((name, level, area, p)) = info.get(&id) else { return };
+                        if ui.selectable_label(false, format!("{indent}{name}")).on_hover_text("Go to this room").clicked() {
+                            pick = Some(id);
+                        }
+                        ui.label(level);
+                        ui.label(format!("{:.1}", area));
+                        let l = all.get(&id).cloned().unwrap_or_default();
+                        ui.label(format!("{:.2}", l.heating / 1000.0));
+                        ui.label(format!("{:.2}", l.cool_total() / 1000.0));
+                        status(ui, p);
+                        ui.end_row();
+                    };
+                    for (ai, a) in self.ahus.iter().enumerate() {
+                        let t = &totals[ai];
+                        let rooms_bad = a.zones.iter().flat_map(|z| &z.room_ids).any(|id| info.get(id).map(|i| !i.3.is_empty()).unwrap_or(false));
+                        let mut p = vec![];
+                        if a.zones.is_empty() {
+                            p.push("no zones");
+                        } else if a.zones.iter().all(|z| z.room_ids.is_empty()) {
+                            p.push("no rooms");
+                        }
+                        if rooms_bad {
+                            p.push("a room needs attention");
+                        }
+                        if ui.selectable_label(false, egui::RichText::new(&a.name).strong().color(ahu_colour(ai))).on_hover_text("Open this AHU's system and coil details").clicked() {
+                            pick_ahu = Some(a.id);
+                        }
+                        ui.label("");
+                        let area: f64 = a.zones.iter().flat_map(|z| &z.room_ids).filter_map(|id| info.get(id)).map(|i| i.2).sum::<f64>() + 0.0;
+                        ui.strong(format!("{:.1}", area));
+                        ui.strong(format!("{:.2}", t.total.heating / 1000.0));
+                        ui.strong(format!("{:.2}", co.as_ref().map(|c| c.ahus[ai].0 .0).unwrap_or(t.total.cool_total()) / 1000.0));
+                        status(ui, &p);
+                        ui.end_row();
+                        for (zi, z) in a.zones.iter().enumerate() {
+                            if ui.selectable_label(false, format!("    {}", z.name)).on_hover_text("Go to this zone's first room").clicked() {
+                                pick_zone = z.room_ids.first().copied();
+                            }
+                            ui.label("");
+                            let area: f64 = z.room_ids.iter().filter_map(|id| info.get(id)).map(|i| i.2).sum::<f64>() + 0.0;
+                            ui.label(format!("{:.1}", area));
+                            ui.label(format!("{:.2}", t.zones[zi].heating / 1000.0));
+                            ui.label(format!("{:.2}", co.as_ref().map(|c| c.ahus[ai].1[zi].0).unwrap_or(t.zones[zi].cool_total()) / 1000.0));
+                            status(ui, if z.room_ids.is_empty() { &["no rooms"] } else { &[] });
+                            ui.end_row();
+                            for id in &z.room_ids {
+                                room_row(ui, *id, "        ");
+                            }
+                        }
+                    }
+                    let loose: Vec<u32> = order.iter().copied().filter(|id| systems::zone_of(&self.ahus, *id).is_none()).collect();
+                    if !loose.is_empty() {
+                        ui.label(egui::RichText::new("Not on a system").strong());
+                        for _ in 0..5 {
+                            ui.label("");
+                        }
+                        ui.end_row();
+                        for id in loose {
+                            room_row(ui, id, "    ");
+                        }
+                    }
+                });
+            });
+        });
+        self.show_summary = open;
+        if let Some(id) = pick.or(pick_zone) {
+            self.select_room(id);
+        }
+        if pick_ahu.is_some() {
+            self.ahu_win = pick_ahu;
+        }
     }
 
     // ------------------------------------------------------------ design data
@@ -893,8 +1664,8 @@ impl App {
             });
             ui.separator();
             ui.strong("Space types");
-            egui::Grid::new("types").striped(true).num_columns(8).show(ui, |ui| {
-                for h in ["Type", "m²/person", "Light W/m²", "Equip W/m²", "OA L/s·p", "OA L/s·m²", "Sens W/p", "Lat W/p"] {
+            egui::Grid::new("types").striped(true).num_columns(10).show(ui, |ui| {
+                for h in ["Type", "m²/person", "Light W/m²", "Equip W/m²", "OA L/s·p", "OA L/s·m²", "Sens W/p", "Lat W/p", "From h", "To h"] {
                     ui.strong(h);
                 }
                 ui.end_row();
@@ -903,12 +1674,39 @@ impl App {
                     for v in [&mut t.m2_per_person, &mut t.lighting_w_m2, &mut t.equipment_w_m2, &mut t.oa_l_s_person, &mut t.oa_l_s_m2, &mut t.sensible_w_person, &mut t.latent_w_person] {
                         ui.add(egui::DragValue::new(v).speed(0.1).range(0.0..=10000.0));
                     }
+                    ui.add(egui::DragValue::new(&mut t.occ_start).speed(0.25).range(0.0..=24.0)).on_hover_text("Occupied from this hour: people, lighting, equipment and ventilation run from here (hourly method)");
+                    ui.add(egui::DragValue::new(&mut t.occ_end).speed(0.25).range(0.0..=24.0)).on_hover_text("Occupied until this hour");
                     ui.end_row();
                 }
             });
         });
         self.show_design = open;
     }
+}
+
+/// A dimension line between two plan points, with end ticks and its length.
+fn paint_dim(painter: &egui::Painter, cam: &Camera, rect: Rect, a: (f64, f64), b: (f64, f64)) {
+    let (pa, pb) = (cam.w2s(rect, a.0, a.1), cam.w2s(rect, b.0, b.1));
+    let col = canvas::INK;
+    painter.line_segment([pa, pb], Stroke::new(1.2_f32, col));
+    let d = pb - pa;
+    if d.length() > 1.0 {
+        let n = Vec2::new(-d.y, d.x).normalized() * 6.0;
+        for p in [pa, pb] {
+            painter.line_segment([p - n, p + n], Stroke::new(1.2_f32, col));
+        }
+    }
+    let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    let mid = pa + d * 0.5;
+    let g = painter.layout_no_wrap(format!("{len:.2} m"), FontId::proportional(11.5), col);
+    let pos = mid - g.size() / 2.0 + Vec2::new(0.0, -10.0);
+    painter.rect_filled(Rect::from_min_size(pos, g.size()).expand(2.0), 2.0, Color32::from_white_alpha(230));
+    painter.galley(pos, g, col);
+}
+
+/// Eight-point compass name of a bearing.
+fn compass(az: f64) -> &'static str {
+    ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][((az.rem_euclid(360.0) + 22.5) / 45.0) as usize % 8]
 }
 
 /// Fill any simple polygon (rooms can be L-shaped, so not only convex) by ear clipping.
@@ -976,8 +1774,39 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("SketchLoads").strong().color(canvas::RED));
                 ui.separator();
-                if ui.button("Design data").clicked() {
-                    self.show_design = true;
+                if ui.button("Summary").on_hover_text("Every AHU, zone and room with its loads and whether its inputs are ready").clicked() {
+                    self.show_summary = true;
+                }
+                ui.menu_button("Data", |ui| {
+                    if ui.button("Design data (set points, U-values, space types)").clicked() {
+                        self.show_design = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Climate and method").clicked() {
+                        self.show_method = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Rooms table").clicked() {
+                        self.show_table = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("My constructions (layers)").clicked() {
+                        self.show_layers = true;
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("View", |ui| {
+                    if ui.button("Load profile graphs").clicked() {
+                        self.show_profile = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("3D view").clicked() {
+                        self.show_3d = true;
+                        ui.close_menu();
+                    }
+                });
+                if ui.button("Report").on_hover_text("PDF load report and Excel export").clicked() {
+                    self.show_report = true;
                 }
                 ui.menu_button("File", |ui| {
                     if ui.button("New").clicked() {
@@ -1007,6 +1836,15 @@ impl eframe::App for App {
         self.plan(ctx);
         self.import_window(ctx);
         self.design_window(ctx);
+        self.summary_window(ctx);
+        self.method_window(ctx);
+        self.ahu_window(ctx);
+        self.report_window(ctx);
+        self.profile_window(ctx);
+        self.table_window(ctx);
+        self.view3d_window(ctx);
+        self.layers_window(ctx);
+        self.prune_systems();
         self.calibrate_dialog(ctx);
     }
 }
@@ -1022,6 +1860,30 @@ fn main() -> eframe::Result<()> {
         },
         ..Default::default()
     };
+    // Batch use: SketchLoads project.sketchloads --report out.pdf [--excel out.xlsx]   (no window opens)
+    let args: Vec<String> = std::env::args().collect();
+    let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    if let (Some(project), true) = (args.get(1), after("--report").is_some() || after("--excel").is_some()) {
+        let f: ProjectFile = match std::fs::read(project).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("Could not open {project}: {e}");
+                std::process::exit(1);
+            }
+        };
+        let mut app = App::new();
+        app.apply_file(f);
+        if let Some(out) = after("--report") {
+            std::fs::write(&out, report::pdf(&app)).unwrap_or_else(|e| eprintln!("Could not write {out}: {e}"));
+        }
+        if let Some(out) = after("--excel") {
+            match report::xlsx(&app) {
+                Ok(b) => std::fs::write(&out, b).unwrap_or_else(|e| eprintln!("Could not write {out}: {e}")),
+                Err(e) => eprintln!("Could not build the Excel file: {e}"),
+            }
+        }
+        return Ok(());
+    }
     let mut app = App::new();
     app.pending = std::env::args_os().nth(1).map(PathBuf::from);
     eframe::run_native("SketchLoads", opts, Box::new(|cc| {
@@ -1036,7 +1898,7 @@ mod tests {
     #[test]
     fn project_file_round_trip() {
         let mut a = App::new();
-        a.levels[0].rooms.push(Room { id: 1, name: "Office 1".into(), pts: vec![(0.0, 0.0), (6.0, 0.0), (6.0, 4.0), (0.0, 4.0)], height: 2.7, space_type: "Office".into(), window_ratio: None, roof_exposed: true, floor_exposed: false, people: None });
+        a.levels[0].rooms.push(Room { id: 1, name: "Office 1".into(), pts: vec![(0.0, 0.0), (6.0, 0.0), (6.0, 4.0), (0.0, 4.0)], height: 2.7, space_type: "Office".into(), window_ratio: None, roof_exposed: true, floor_exposed: false, people: None, unconditioned: false, windows: vec![], oa: None });
         a.levels[0].bgs.push(Bg::new_at_origin("data:image/png;base64,".into(), "GF", 1000.0, 0.01, 0.55));
         let s = serde_json::to_string(&a.to_file()).unwrap();
         let mut f: ProjectFile = serde_json::from_str(&s).unwrap();
@@ -1044,5 +1906,133 @@ mod tests {
         assert!((canvas::poly_area(&f.levels[0].rooms[0].pts) - 24.0).abs() < 1e-9);
         let bg: Bg = f.levels[0].bgs.pop().map(Bg::from).unwrap();
         assert_eq!(bg, a.levels[0].bgs[0]);
+    }
+
+    fn room(id: u32, x: f64) -> Room {
+        // 10 x 8 m offices standing apart, so every wall is external and all six have the same load
+        Room { id, name: format!("Room {id}"), pts: vec![(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 8.0), (x, 8.0)], height: 2.7, space_type: "Office".into(), window_ratio: None, roof_exposed: true, floor_exposed: false, people: None, unconditioned: false, windows: vec![], oa: None }
+    }
+
+    #[test]
+    fn systems_save_reopen_and_subtotal() {
+        // 2 AHUs, 3 zones, 6 rooms: AHU-1 = North (rooms 1, 2) + South (3); AHU-2 = Core (4, 5, 6).
+        let mut a = App::new();
+        for i in 1..=6u32 {
+            a.levels[0].rooms.push(room(i, i as f64 * 20.0));
+        }
+        a.next_id = 30;
+        a.ahus = vec![
+            Ahu { id: 10, name: "AHU-1".into(), zones: vec![Zone { id: 11, name: "North".into(), room_ids: vec![1, 2] }, Zone { id: 12, name: "South".into(), room_ids: vec![3] }], ..Default::default() },
+            Ahu { id: 20, name: "AHU-2".into(), zones: vec![Zone { id: 21, name: "Core".into(), room_ids: vec![4, 5, 6] }], ..Default::default() },
+        ];
+        let json = serde_json::to_string(&a.to_file()).unwrap();
+        let mut b = App::new();
+        b.apply_file(serde_json::from_str(&json).unwrap());
+        assert_eq!(b.ahus, a.ahus);
+        let all = b.all_room_loads();
+        let one = all[&1].clone();
+        assert!(one.heating > 0.0 && all.values().all(|l| (l.heating - one.heating).abs() < 1e-6));
+        let t = systems::subtotals(&b.ahus, &all);
+        let close = |x: f64, y: f64| (x - y).abs() < 1e-6;
+        assert!(close(t[0].zones[0].heating, 2.0 * one.heating));
+        assert!(close(t[0].zones[1].cool_total(), one.cool_total()));
+        assert!(close(t[0].total.heating, 3.0 * one.heating));
+        assert!(close(t[1].total.cool_total(), 3.0 * one.cool_total()));
+        // deleting a room takes it off its zone
+        b.levels[0].rooms.retain(|r| r.id != 2);
+        b.prune_systems();
+        assert_eq!(b.ahus[0].zones[0].room_ids, vec![1]);
+    }
+
+    #[test]
+    fn v0_2_project_file_still_opens() {
+        // as saved by v0.2: no "ahus", rooms without the optional fields, no "design"
+        let old = r#"{"app":"SketchLoads","version":1,"next_id":3,"levels":[{"id":"L1","name":"Ground","bgs":[],
+            "rooms":[{"id":1,"name":"Office 1","pts":[[0,0],[6,0],[6,4],[0,4]],"height":2.7,"space_type":"Office"},
+                     {"id":2,"name":"Store","pts":[[6,0],[9,0],[9,4],[6,4]],"height":2.7,"space_type":"Store","roof_exposed":false}]}]}"#;
+        let mut a = App::new();
+        a.apply_file(serde_json::from_str(old).unwrap());
+        assert!(a.ahus.is_empty());
+        assert_eq!(a.levels[0].rooms.len(), 2);
+        assert!(a.levels[0].rooms[0].roof_exposed && !a.levels[0].rooms[1].roof_exposed);
+        assert_eq!(a.design, Design::default());
+        assert_eq!(a.location, Location::default());
+        assert!((a.all_room_loads()[&1].wall_area - (6.0 + 4.0 + 6.0) * 2.7 * 0.7).abs() < 1e-9);
+    }
+
+    fn two_ahu_project() -> App {
+        let mut a = App::new();
+        for i in 1..=4u32 {
+            let mut r = room(i, i as f64 * 20.0);
+            // a 6 x 1.5 m window on a different wall of each room: south, east, north, west
+            r.windows.push(WindowDef { edge: (i as usize - 1) % 4, pos: 4.0, width: 6.0, height: 1.5, sill: 0.9, glazing: "Double clear".into(), shade: Shade::default() });
+            a.levels[0].rooms.push(r);
+        }
+        a.ahus = vec![
+            Ahu { id: 10, name: "AHU-1".into(), zones: vec![Zone { id: 11, name: "A".into(), room_ids: vec![1, 2] }], circuit: "CHW-1".into(), ..Default::default() },
+            Ahu { id: 20, name: "AHU-2".into(), zones: vec![Zone { id: 21, name: "B".into(), room_ids: vec![3, 4] }], circuit: "CHW-1".into(), ..Default::default() },
+        ];
+        a
+    }
+
+    #[test]
+    fn ahu_block_is_the_coincident_load_and_the_coil_balances() {
+        let a = two_ahu_project();
+        let res = a.results();
+        let c = calc::ahu_calc(&a.design, &a.location, &a.ahus[0], &res);
+        // together the rooms never need more than their own peaks added up
+        let own: f64 = c.rooms.iter().map(|r| r.rsh_peak).sum();
+        assert!(c.block.rsh <= own + 1e-6 && c.block.rsh > 0.6 * own, "{} vs {own}", c.block.rsh);
+        // coil energy balance: coil = room loads + outdoor air brought to room condition
+        let k = &c.sizing.coil;
+        let oa_s = 1.2 * k.oa_l_s * (c.block.outdoor.t - c.block.room.t);
+        let oa_l = 3.0 * k.oa_l_s * (c.block.outdoor.w - c.block.room.w);
+        assert!((k.sensible - (c.block.rsh + oa_s)).abs() < 1e-6);
+        assert!((k.latent - (c.block.rlh + oa_l)).abs() < 1e-6);
+        // the shared circuit needs no more than the two AHUs added up
+        let circuits = calc::circuits(&a.design, &a.location, &a.ahus, &res);
+        let c2 = calc::ahu_calc(&a.design, &a.location, &a.ahus[1], &res);
+        assert_eq!(circuits.len(), 1);
+        assert!(circuits[0].1 <= c.sizing.cooling + c2.sizing.cooling + 1e-6 && circuits[0].1 > 0.0);
+    }
+
+    #[test]
+    fn report_and_excel_are_built() {
+        let mut a = two_ahu_project();
+        a.info.name = "Test building".into();
+        let pdf = report::pdf(&a);
+        assert!(pdf.starts_with(b"%PDF-1.4") && pdf.ends_with(b"%%EOF\n"));
+        let text = String::from_utf8_lossy(&pdf).to_string();
+        for needle in ["Heating and cooling load report", "Load summary", "Room load sheets", "AHU-1", "Building load profile"] {
+            assert!(text.contains(needle), "{needle}");
+        }
+        // with every section off only the title page is left
+        a.report = report::ReportOptions { design: false, summary: false, systems: false, rooms: false, profile: false };
+        assert!(report::pdf(&a).len() < pdf.len() / 3);
+        let x = report::xlsx(&a).unwrap();
+        assert!(x.starts_with(b"PK") && x.len() > 2000);
+    }
+
+    #[test]
+    fn select_many_duplicate_delete_and_dimensions() {
+        let mut a = two_ahu_project();
+        a.sel = Some(0);
+        a.multi = vec![2, 0, 9]; // a repeat and an index that no longer exists are ignored
+        assert_eq!(a.selected_rooms(), vec![0, 2]);
+        a.duplicate_selected();
+        assert_eq!(a.levels[0].rooms.len(), 6);
+        let copy = &a.levels[0].rooms[4];
+        // the copy is 1 m right and 1 m down, keeps its window, and has a new id
+        assert_eq!(copy.pts[0], (a.levels[0].rooms[0].pts[0].0 + 1.0, a.levels[0].rooms[0].pts[0].1 - 1.0));
+        assert_eq!(copy.windows.len(), 1);
+        assert!(a.levels[0].rooms.iter().filter(|r| r.id == copy.id).count() == 1);
+        assert_eq!(a.selected_rooms(), vec![4, 5]);
+        a.delete_selected();
+        assert_eq!(a.levels[0].rooms.len(), 4);
+        // dimensions are saved with the level
+        a.levels[0].dims.push([(0.0, 0.0), (24.0, 0.0)]);
+        let mut b = App::new();
+        b.apply_file(serde_json::from_str(&serde_json::to_string(&a.to_file()).unwrap()).unwrap());
+        assert_eq!(b.levels[0].dims, vec![[(0.0, 0.0), (24.0, 0.0)]]);
     }
 }

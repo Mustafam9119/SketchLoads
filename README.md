@@ -6,21 +6,34 @@ SketchLoads is an AES desktop app for Windows, written in Rust. Drawings are imp
 
 Owner: Rami Qureshi (AES Software Development) · Reviewer: Chen Wei
 
-## What it does (v0.3)
-- **Drawings:** imports a PDF page (through Pdfium) or an image at 1:N, or sets the scale from two points a known distance apart. A drawing can be shown in colour, grey or halftone, with its own opacity.
-- **Tracing:** rooms are traced corner by corner, as in SketchFlow. Click each corner. Enter, double-click, right-click or clicking the first corner finishes the room; Backspace removes the last corner and Esc cancels. Corners and walls snap, and Shift or Ortho squares the line.
-- **External walls are found from the trace.** A wall shared with another room is an inside wall. External walls are drawn in red.
-- **Loads per room:** preliminary steady-state peak values.
-  - **Heating:** conduction U·A·ΔT plus outdoor air at 1.2 × L/s × ΔT.
-  - **Cooling, sensible:** conduction, solar through glass, people, lighting, equipment and outdoor air.
-  - **Cooling, latent:** people, plus outdoor air at 3.0 × L/s × Δw.
-- **Design data:** climate, U-values, window share, solar, infiltration, margins and a table of space types. Each room can override its window share and people count, and set whether its roof and floor are exposed.
-- **Results:** per room, per level and in W/m², with a breakdown for each room.
-- **Systems:** AHU → zone → room. Each room goes in one zone, rooms are coloured by AHU on the plan, and zones and AHUs show their totals. These totals are sums of room peaks until the hourly method arrives.
-- **Project summary:** every AHU, zone and room on one screen, with "OK" or the reason it needs attention (not in a zone, zero area, no height, unknown space type). Click a room to go to it.
-- **Projects:** levels, `.sketchloads` project files, and `SketchLoads.exe plan.pdf` opens a drawing straight from the command line.
+## What it does (v0.12)
+- **Drawings:** imports a PDF page (through Pdfium) or an image at 1:N, or sets the scale from two points a known distance apart.
+- **Tracing:** rooms are traced corner by corner, as in SketchFlow, with the same snapping.
+- **Walls from the trace.** Each wall is external (red), internal, or a partition next to an unconditioned room (dashed orange), and has a compass bearing from the project's north angle.
+- **Windows** are placed on external walls with the Window tool. Each has a size, sill height, glazing type, overhang, side fins and reveal. Walls without placed windows use a window percentage.
+- **Neighbouring buildings** are traced with the Building tool and shade the windows.
+- **Climate:** a location with monthly design dry-bulb, wet-bulb and daily range, entered by hand or loaded from a file.
+- **Hourly method:** a 24-hour design day in each month, sun position by orientation, shading, and thermal storage by building weight. A Quick estimate (one steady-state peak) is still available.
+- **Constructions:** U-value and surface density calculated from material layers, with a starter library.
+- **Systems:** AHU → zone → room, with coincident peaks for zones, AHUs and the whole building, and plant diversity factors.
+- **AHU sizing:** constant volume, VAV, heat pump / VRF and direct evaporative systems; coil by leaving temperature, bypass factor or fixed air quantity; reheat; heat exchanger or indirect evaporative cooler on the outdoor air; chilled and heating water circuits; a psychrometric chart per AHU.
+- **Outputs:** project summary with input checks, load profile graphs, a 3D view, a PDF load report with selectable sections, and an Excel export.
+- **Editing many rooms:** a rooms table with fill-down, on this level or the whole project.
+- **Batch use:** `SketchLoads.exe project.sketchloads --report out.pdf --excel out.xlsx` writes the report without opening a window.
 
-**The defaults are starting values (Brisbane-like) only. Check them on every project** against the climate data, NCC Section J and the brief.
+## Values that must be checked on every project
+SketchLoads ships no copied climate or standards data. These are starting values only:
+- **Climate data.** The default location is a placeholder (Brisbane's position, the same design point every month). Enter the project's design data.
+- **Clear-sky sun model.** An open model (Meinel direct beam, Liu and Jordan diffuse), not ASHRAE's, which needs per-location data AES doesn't hold.
+- **Thermal storage.** The conduction and radiant time series are computed first-order responses, not ASHRAE's published tables. Results have not yet been compared with a published worked example.
+- **Outdoor air.** AHU outdoor air is the sum of the rooms. The AS 1668.2 multiple-enclosure calculation is not applied, because AES doesn't hold the standard.
+- **Materials, glazing, space types, radiant fractions, sol-air factor, daily temperature profile, weight class limits.** All generic.
+
+## Not built yet
+- Dimensions, multi-select with move and copy, and moving a drawing with the mouse (SketchFlow plan tools).
+- An editor for your own material layers (the project file accepts custom constructions, but there is no screen for them).
+- A shadow preview by month and hour.
+- Fan heat, duct gains and humidity control equipment.
 
 ## Download
 Downloads are on the repo's **Releases** page, not under Actions. Every push builds the app on Windows and runs the tests:
@@ -37,13 +50,13 @@ Nothing is signed yet, so SmartScreen may ask: click "More info", then "Run anyw
 | Folder | What |
 |---|---|
 | `crates/canvas` | The tracing canvas: camera, grid background and theme, PDF and image import, underlays, snapping, corner tracing, calibration and polygon geometry. It's taken from SketchFlow v1.2.4 (`plan.rs`, `io.rs`, `core::drawing`) and kept in step with it by hand. |
-| `crates/sketchloads` | The app (`main.rs`), the load engine (`loads.rs`) and systems (`systems.rs`). The engine files have no drawing or screen code. |
+| `crates/sketchloads` | The app (`main.rs`, `ui2.rs`, `ui3.rs`), glue (`calc.rs`, `report.rs`, `pdfw.rs`) and the engine: `loads.rs`, `walls.rs`, `solar.rs`, `climate.rs`, `hourly.rs`, `constructions.rs`, `psychro.rs`, `coil.rs`, `systems.rs`. The engine files have no drawing or screen code. |
 | `docs/` | Notes on how the canvas maps to SketchFlow. |
 
 ```
-cargo test --workspace          # 16 tests, including a hand-checked office load
+cargo test --workspace          # 45 tests, each calculation checked by hand in its comments
 cargo run -p sketchloads        # needs pdfium.dll / libpdfium.so next to the binary for PDFs
 ```
 
 ## Next
-The phases are in `docs/BUILD-BRIEF.md`. Phase 1 (systems and summary) is done. Phase 2 is walls with orientation, windows placed on walls, and walls next to unconditioned rooms.
+All ten phases in `docs/BUILD-BRIEF.md` have a first version. What remains is listed under "Not built yet" and "Values that must be checked" above.

@@ -126,3 +126,78 @@ pub fn nearest_external_wall(rooms: &[Room], walls: &HashMap<u32, Vec<Wall>>, p:
     }
     best
 }
+
+// ---------------------------------------------------------------- AHUs, circuits, building
+pub struct AhuCalc {
+    /// coincident room loads and the conditions at that hour
+    pub block: coil::CoilInput,
+    pub rooms: Vec<coil::RoomAir>,
+    /// (month 0–11, hour) of the AHU's coincident peak (hourly method)
+    pub peak: Option<(usize, usize)>,
+    pub sizing: coil::AhuSizing,
+}
+
+/// The loads an AHU has to meet at its coincident peak, and its sizing.
+pub fn ahu_calc(d: &Design, loc: &Location, ahu: &Ahu, res: &Results) -> AhuCalc {
+    let ids: Vec<u32> = ahu.zones.iter().flat_map(|z| z.room_ids.iter().copied()).collect();
+    // a room's air is sized on its highest room sensible heat, which can fall at a different hour from its total peak
+    let rsh_peak = |id: &u32, l: &Loads| res.profiles.get(id).map(|p| p.rsh.iter().copied().fold(0.0, f64::max)).unwrap_or(l.rsh);
+    let rooms: Vec<coil::RoomAir> = ids.iter().filter_map(|id| res.loads.get(id).map(|l| coil::RoomAir { id: *id, rsh_peak: rsh_peak(id, l), cool_total: l.cool_total(), heating: l.heating })).collect();
+    let oa: f64 = ids.iter().filter_map(|id| res.loads.get(id)).map(|l| l.oa_l_s).sum();
+    let room = coil::Air { t: d.cool_in_c, w: d.cool_in_w };
+    let hot = loc.month(loc.hottest_month());
+    let (mut block, mut peak) = (coil::CoilInput { rsh: rooms.iter().map(|r| r.rsh_peak).sum(), rlh: ids.iter().filter_map(|id| res.loads.get(id)).map(|l| l.rlh).sum(), room, outdoor: coil::Air { t: d.summer_out_c, w: d.summer_out_w }, outdoor_wb: hot.wb, oa_l_s: oa }, None);
+    if d.method == Method::Hourly {
+        let sum = hourly::sum(ids.iter().filter_map(|id| res.profiles.get(id)));
+        let (total, m, h) = sum.peak();
+        if total > 0.0 {
+            let md = loc.month(m);
+            let i = m * 24 + h;
+            block.rsh = sum.rsh[i];
+            block.rlh = sum.rlh[i];
+            block.outdoor = coil::Air { t: climate::hourly_temp(md.db, md.range, h as f64), w: psychro::w_from_wb(md.db, md.wb, psychro::P_ATM) * 1000.0 };
+            block.outdoor_wb = md.wb;
+            peak = Some((m, h));
+        }
+    }
+    let sizing = coil::size_ahu(&ahu.settings, &block, &rooms);
+    AhuCalc { block, rooms, peak, sizing }
+}
+
+/// Chilled and heating water circuits: (name, cooling W, heating W). AHUs with no circuit name are left out.
+/// Cooling is the sum of the AHU capacities scaled by how far the circuit's rooms peak together,
+/// with the plant diversity factors applied.
+pub fn circuits(d: &Design, loc: &Location, ahus: &[Ahu], res: &Results) -> Vec<(String, f64, f64)> {
+    let mut names: Vec<String> = ahus.iter().map(|a| a.circuit.trim().to_string()).filter(|n| !n.is_empty()).collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|n| {
+            let on: Vec<&Ahu> = ahus.iter().filter(|a| a.circuit.trim() == n).collect();
+            let calcs: Vec<AhuCalc> = on.iter().map(|a| ahu_calc(d, loc, a, res)).collect();
+            let capacity: f64 = calcs.iter().map(|c| c.sizing.cooling).sum();
+            let heating: f64 = calcs.iter().map(|c| c.sizing.heating.max(c.sizing.reheat)).sum();
+            let mut ratio = 1.0;
+            if d.method == Method::Hourly {
+                let ids = |a: &Ahu| a.zones.iter().flat_map(|z| z.room_ids.iter().copied()).collect::<Vec<u32>>();
+                let each: f64 = on.iter().map(|a| hourly::sum(ids(a).iter().filter_map(|id| res.profiles.get(id))).peak().0).sum();
+                let all: Vec<u32> = on.iter().flat_map(|a| ids(a)).collect();
+                let together = hourly::sum(all.iter().filter_map(|id| res.profiles.get(id))).peak_diversified(d.diversity_people, d.diversity_lights, d.diversity_equipment).0;
+                if each > 0.0 {
+                    ratio = (together / each).min(1.0);
+                }
+            }
+            (n, capacity * ratio, heating)
+        })
+        .collect()
+}
+
+/// The whole building's hourly profile (hourly method).
+pub fn building_profile(res: &Results) -> Option<Profile> {
+    if res.profiles.is_empty() {
+        None
+    } else {
+        Some(hourly::sum(res.profiles.values()))
+    }
+}

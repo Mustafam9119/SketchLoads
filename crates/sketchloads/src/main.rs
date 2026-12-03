@@ -6,6 +6,8 @@
 //! 0.1 m grid, origin cross, grey tool bar, red primary buttons). Rooms are traced as polygons;
 //! areas, perimeters and volumes are shown. The load calculation comes next and stays separate
 //! from the drawing code.
+// parts of the engine API are used only by tests or kept for later screens
+#![allow(dead_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -15,13 +17,17 @@ use std::path::PathBuf;
 
 mod calc;
 mod climate;
+mod coil;
 mod constructions;
 mod hourly;
 mod loads;
+mod pdfw;
 mod psychro;
+mod report;
 mod solar;
 mod systems;
 mod ui2;
+mod ui3;
 mod walls;
 use climate::Location;
 use loads::{Design, Loads, OaSpec};
@@ -155,6 +161,11 @@ struct ProjectFile {
     /// climate (added in v0.5)
     #[serde(default)]
     location: Location,
+    /// project details and the report template (added in v0.11)
+    #[serde(default)]
+    info: report::ProjectInfo,
+    #[serde(default)]
+    report: report::ReportOptions,
     levels: Vec<LevelFile>,
 }
 
@@ -187,6 +198,19 @@ struct App {
     show_summary: bool,
     location: Location,
     show_method: bool,
+    info: report::ProjectInfo,
+    report: report::ReportOptions,
+    /// AHU whose details window is open
+    ahu_win: Option<u32>,
+    show_report: bool,
+    show_profile: bool,
+    profile_month: Option<usize>,
+    profile_room: bool,
+    show_table: bool,
+    table_all_levels: bool,
+    show_3d: bool,
+    /// 3D view: turn and tilt (radians)
+    view3d: (f32, f32),
     /// results of the last calculation, with the fingerprint of the inputs they belong to
     cache: RefCell<Option<(u64, Rc<calc::Results>)>>,
     levels: Vec<Level>,
@@ -234,6 +258,17 @@ impl App {
             show_summary: false,
             location: Location::default(),
             show_method: false,
+            info: report::ProjectInfo::default(),
+            report: report::ReportOptions::default(),
+            ahu_win: None,
+            show_report: false,
+            show_profile: false,
+            profile_month: None,
+            profile_room: false,
+            show_table: false,
+            table_all_levels: false,
+            show_3d: false,
+            view3d: (0.6, 0.9),
             cache: RefCell::new(None),
             path: None,
             pointer: None,
@@ -291,6 +326,8 @@ impl App {
             design: self.design.clone(),
             ahus: self.ahus.clone(),
             location: self.location.clone(),
+            info: self.info.clone(),
+            report: self.report,
             levels: self
                 .levels
                 .iter()
@@ -324,6 +361,8 @@ impl App {
         self.design = f.design;
         self.ahus = f.ahus;
         self.location = f.location;
+        self.info = f.info;
+        self.report = f.report;
         self.levels = f.levels.into_iter().map(|l| Level { id: l.id, name: l.name, bgs: l.bgs.into_iter().map(Bg::from).collect(), rooms: l.rooms, buildings: l.buildings }).collect();
         self.prune_systems();
     }
@@ -1134,7 +1173,7 @@ impl App {
         if add_ahu {
             let (aid, zid) = (self.new_id(), self.new_id());
             let n = self.ahus.len() + 1;
-            self.ahus.push(Ahu { id: aid, name: format!("AHU-{n}"), zones: vec![Zone { id: zid, name: "Zone 1".into(), room_ids: vec![] }] });
+            self.ahus.push(Ahu { id: aid, name: format!("AHU-{n}"), zones: vec![Zone { id: zid, name: "Zone 1".into(), room_ids: vec![] }], ..Default::default() });
         }
         if self.ahus.is_empty() {
             ui.label(egui::RichText::new("No systems yet. Add an AHU, then put each room in a zone.").color(Color32::GRAY));
@@ -1148,12 +1187,16 @@ impl App {
             _ => format!("H {:.1} · C {:.1} kW", l.heating / 1000.0, l.cool_total() / 1000.0),
         };
         let (mut add_zone, mut del_ahu, mut del_zone) = (None, None, None);
+        let mut open_ahu = None;
         for (ai, a) in self.ahus.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                 ui.painter().rect_filled(r, 2.0, ahu_colour(ai));
                 ui.add(egui::TextEdit::singleline(&mut a.name).desired_width(90.0));
                 ui.label(egui::RichText::new(kw(&totals[ai].total, co.as_ref().map(|c| c.ahus[ai].0))).strong());
+                if ui.small_button("Details").on_hover_text("System type, coil, air quantities and the psychrometric chart").clicked() {
+                    open_ahu = Some(a.id);
+                }
             });
             for (zi, z) in a.zones.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
@@ -1174,6 +1217,12 @@ impl App {
                     del_ahu = Some(ai);
                 }
             });
+        }
+        if open_ahu.is_some() {
+            self.ahu_win = open_ahu;
+        }
+        for (name, cool, heat) in calc::circuits(&self.design, &self.location, &self.ahus, &res) {
+            ui.label(format!("Circuit {name}: cooling {:.1} kW · heating {:.1} kW", cool / 1000.0, heat / 1000.0));
         }
         if let Some(ai) = add_zone {
             let id = self.new_id();
@@ -1233,6 +1282,8 @@ impl App {
         }
         let ok = Color32::from_rgb(0x2E, 0x7D, 0x32);
         let mut pick = None;
+        let mut pick_ahu = None;
+        let mut pick_zone = None;
         let mut open = true;
         egui::Window::new("Project summary").open(&mut open).default_width(640.0).default_height(520.0).show(ctx, |ui| {
             let n_bad = info.values().filter(|i| !i.3.is_empty()).count();
@@ -1282,7 +1333,9 @@ impl App {
                         if rooms_bad {
                             p.push("a room needs attention");
                         }
-                        ui.label(egui::RichText::new(&a.name).strong().color(ahu_colour(ai)));
+                        if ui.selectable_label(false, egui::RichText::new(&a.name).strong().color(ahu_colour(ai))).on_hover_text("Open this AHU's system and coil details").clicked() {
+                            pick_ahu = Some(a.id);
+                        }
                         ui.label("");
                         let area: f64 = a.zones.iter().flat_map(|z| &z.room_ids).filter_map(|id| info.get(id)).map(|i| i.2).sum::<f64>() + 0.0;
                         ui.strong(format!("{:.1}", area));
@@ -1291,7 +1344,9 @@ impl App {
                         status(ui, &p);
                         ui.end_row();
                         for (zi, z) in a.zones.iter().enumerate() {
-                            ui.label(format!("    {}", z.name));
+                            if ui.selectable_label(false, format!("    {}", z.name)).on_hover_text("Go to this zone's first room").clicked() {
+                                pick_zone = z.room_ids.first().copied();
+                            }
                             ui.label("");
                             let area: f64 = z.room_ids.iter().filter_map(|id| info.get(id)).map(|i| i.2).sum::<f64>() + 0.0;
                             ui.label(format!("{:.1}", area));
@@ -1319,8 +1374,11 @@ impl App {
             });
         });
         self.show_summary = open;
-        if let Some(id) = pick {
+        if let Some(id) = pick.or(pick_zone) {
             self.select_room(id);
+        }
+        if pick_ahu.is_some() {
+            self.ahu_win = pick_ahu;
         }
     }
 
@@ -1392,8 +1450,8 @@ impl App {
             });
             ui.separator();
             ui.strong("Space types");
-            egui::Grid::new("types").striped(true).num_columns(8).show(ui, |ui| {
-                for h in ["Type", "m²/person", "Light W/m²", "Equip W/m²", "OA L/s·p", "OA L/s·m²", "Sens W/p", "Lat W/p"] {
+            egui::Grid::new("types").striped(true).num_columns(10).show(ui, |ui| {
+                for h in ["Type", "m²/person", "Light W/m²", "Equip W/m²", "OA L/s·p", "OA L/s·m²", "Sens W/p", "Lat W/p", "From h", "To h"] {
                     ui.strong(h);
                 }
                 ui.end_row();
@@ -1402,6 +1460,8 @@ impl App {
                     for v in [&mut t.m2_per_person, &mut t.lighting_w_m2, &mut t.equipment_w_m2, &mut t.oa_l_s_person, &mut t.oa_l_s_m2, &mut t.sensible_w_person, &mut t.latent_w_person] {
                         ui.add(egui::DragValue::new(v).speed(0.1).range(0.0..=10000.0));
                     }
+                    ui.add(egui::DragValue::new(&mut t.occ_start).speed(0.25).range(0.0..=24.0)).on_hover_text("Occupied from this hour: people, lighting, equipment and ventilation run from here (hourly method)");
+                    ui.add(egui::DragValue::new(&mut t.occ_end).speed(0.25).range(0.0..=24.0)).on_hover_text("Occupied until this hour");
                     ui.end_row();
                 }
             });
@@ -1480,14 +1540,35 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("SketchLoads").strong().color(canvas::RED));
                 ui.separator();
-                if ui.button("Summary").clicked() {
+                if ui.button("Summary").on_hover_text("Every AHU, zone and room with its loads and whether its inputs are ready").clicked() {
                     self.show_summary = true;
                 }
-                if ui.button("Climate and method").clicked() {
-                    self.show_method = true;
-                }
-                if ui.button("Design data").clicked() {
-                    self.show_design = true;
+                ui.menu_button("Data", |ui| {
+                    if ui.button("Design data (set points, U-values, space types)").clicked() {
+                        self.show_design = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Climate and method").clicked() {
+                        self.show_method = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Rooms table").clicked() {
+                        self.show_table = true;
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("View", |ui| {
+                    if ui.button("Load profile graphs").clicked() {
+                        self.show_profile = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("3D view").clicked() {
+                        self.show_3d = true;
+                        ui.close_menu();
+                    }
+                });
+                if ui.button("Report").on_hover_text("PDF load report and Excel export").clicked() {
+                    self.show_report = true;
                 }
                 ui.menu_button("File", |ui| {
                     if ui.button("New").clicked() {
@@ -1519,6 +1600,11 @@ impl eframe::App for App {
         self.design_window(ctx);
         self.summary_window(ctx);
         self.method_window(ctx);
+        self.ahu_window(ctx);
+        self.report_window(ctx);
+        self.profile_window(ctx);
+        self.table_window(ctx);
+        self.view3d_window(ctx);
         self.prune_systems();
         self.calibrate_dialog(ctx);
     }
@@ -1535,6 +1621,30 @@ fn main() -> eframe::Result<()> {
         },
         ..Default::default()
     };
+    // Batch use: SketchLoads project.sketchloads --report out.pdf [--excel out.xlsx]   (no window opens)
+    let args: Vec<String> = std::env::args().collect();
+    let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    if let (Some(project), true) = (args.get(1), after("--report").is_some() || after("--excel").is_some()) {
+        let f: ProjectFile = match std::fs::read(project).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("Could not open {project}: {e}");
+                std::process::exit(1);
+            }
+        };
+        let mut app = App::new();
+        app.apply_file(f);
+        if let Some(out) = after("--report") {
+            std::fs::write(&out, report::pdf(&app)).unwrap_or_else(|e| eprintln!("Could not write {out}: {e}"));
+        }
+        if let Some(out) = after("--excel") {
+            match report::xlsx(&app) {
+                Ok(b) => std::fs::write(&out, b).unwrap_or_else(|e| eprintln!("Could not write {out}: {e}")),
+                Err(e) => eprintln!("Could not build the Excel file: {e}"),
+            }
+        }
+        return Ok(());
+    }
     let mut app = App::new();
     app.pending = std::env::args_os().nth(1).map(PathBuf::from);
     eframe::run_native("SketchLoads", opts, Box::new(|cc| {
@@ -1573,8 +1683,8 @@ mod tests {
         }
         a.next_id = 30;
         a.ahus = vec![
-            Ahu { id: 10, name: "AHU-1".into(), zones: vec![Zone { id: 11, name: "North".into(), room_ids: vec![1, 2] }, Zone { id: 12, name: "South".into(), room_ids: vec![3] }] },
-            Ahu { id: 20, name: "AHU-2".into(), zones: vec![Zone { id: 21, name: "Core".into(), room_ids: vec![4, 5, 6] }] },
+            Ahu { id: 10, name: "AHU-1".into(), zones: vec![Zone { id: 11, name: "North".into(), room_ids: vec![1, 2] }, Zone { id: 12, name: "South".into(), room_ids: vec![3] }], ..Default::default() },
+            Ahu { id: 20, name: "AHU-2".into(), zones: vec![Zone { id: 21, name: "Core".into(), room_ids: vec![4, 5, 6] }], ..Default::default() },
         ];
         let json = serde_json::to_string(&a.to_file()).unwrap();
         let mut b = App::new();
@@ -1609,5 +1719,58 @@ mod tests {
         assert_eq!(a.design, Design::default());
         assert_eq!(a.location, Location::default());
         assert!((a.all_room_loads()[&1].wall_area - (6.0 + 4.0 + 6.0) * 2.7 * 0.7).abs() < 1e-9);
+    }
+
+    fn two_ahu_project() -> App {
+        let mut a = App::new();
+        for i in 1..=4u32 {
+            let mut r = room(i, i as f64 * 20.0);
+            // a 6 x 1.5 m window on a different wall of each room: south, east, north, west
+            r.windows.push(WindowDef { edge: (i as usize - 1) % 4, pos: 4.0, width: 6.0, height: 1.5, sill: 0.9, glazing: "Double clear".into(), shade: Shade::default() });
+            a.levels[0].rooms.push(r);
+        }
+        a.ahus = vec![
+            Ahu { id: 10, name: "AHU-1".into(), zones: vec![Zone { id: 11, name: "A".into(), room_ids: vec![1, 2] }], circuit: "CHW-1".into(), ..Default::default() },
+            Ahu { id: 20, name: "AHU-2".into(), zones: vec![Zone { id: 21, name: "B".into(), room_ids: vec![3, 4] }], circuit: "CHW-1".into(), ..Default::default() },
+        ];
+        a
+    }
+
+    #[test]
+    fn ahu_block_is_the_coincident_load_and_the_coil_balances() {
+        let a = two_ahu_project();
+        let res = a.results();
+        let c = calc::ahu_calc(&a.design, &a.location, &a.ahus[0], &res);
+        // together the rooms never need more than their own peaks added up
+        let own: f64 = c.rooms.iter().map(|r| r.rsh_peak).sum();
+        assert!(c.block.rsh <= own + 1e-6 && c.block.rsh > 0.6 * own, "{} vs {own}", c.block.rsh);
+        // coil energy balance: coil = room loads + outdoor air brought to room condition
+        let k = &c.sizing.coil;
+        let oa_s = 1.2 * k.oa_l_s * (c.block.outdoor.t - c.block.room.t);
+        let oa_l = 3.0 * k.oa_l_s * (c.block.outdoor.w - c.block.room.w);
+        assert!((k.sensible - (c.block.rsh + oa_s)).abs() < 1e-6);
+        assert!((k.latent - (c.block.rlh + oa_l)).abs() < 1e-6);
+        // the shared circuit needs no more than the two AHUs added up
+        let circuits = calc::circuits(&a.design, &a.location, &a.ahus, &res);
+        let c2 = calc::ahu_calc(&a.design, &a.location, &a.ahus[1], &res);
+        assert_eq!(circuits.len(), 1);
+        assert!(circuits[0].1 <= c.sizing.cooling + c2.sizing.cooling + 1e-6 && circuits[0].1 > 0.0);
+    }
+
+    #[test]
+    fn report_and_excel_are_built() {
+        let mut a = two_ahu_project();
+        a.info.name = "Test building".into();
+        let pdf = report::pdf(&a);
+        assert!(pdf.starts_with(b"%PDF-1.4") && pdf.ends_with(b"%%EOF\n"));
+        let text = String::from_utf8_lossy(&pdf).to_string();
+        for needle in ["Heating and cooling load report", "Load summary", "Room load sheets", "AHU-1", "Building load profile"] {
+            assert!(text.contains(needle), "{needle}");
+        }
+        // with every section off only the title page is left
+        a.report = report::ReportOptions { design: false, summary: false, systems: false, rooms: false, profile: false };
+        assert!(report::pdf(&a).len() < pdf.len() / 3);
+        let x = report::xlsx(&a).unwrap();
+        assert!(x.starts_with(b"PK") && x.len() > 2000);
     }
 }

@@ -21,6 +21,12 @@ pub struct Ahu {
     pub name: String,
     #[serde(default)]
     pub zones: Vec<Zone>,
+    /// system type, coil and outdoor air (added in v0.9)
+    #[serde(default)]
+    pub settings: crate::coil::AhuSettings,
+    /// chilled / heating water circuit this AHU is on (empty = none)
+    #[serde(default)]
+    pub circuit: String,
 }
 
 /// (AHU id, zone id) of the zone a room is in.
@@ -134,8 +140,8 @@ mod tests {
 
     fn two_ahus() -> Vec<Ahu> {
         vec![
-            Ahu { id: 10, name: "AHU-1".into(), zones: vec![Zone { id: 11, name: "North".into(), room_ids: vec![] }, Zone { id: 12, name: "South".into(), room_ids: vec![] }] },
-            Ahu { id: 20, name: "AHU-2".into(), zones: vec![Zone { id: 21, name: "Core".into(), room_ids: vec![] }] },
+            Ahu { id: 10, name: "AHU-1".into(), zones: vec![Zone { id: 11, name: "North".into(), room_ids: vec![] }, Zone { id: 12, name: "South".into(), room_ids: vec![] }], ..Default::default() },
+            Ahu { id: 20, name: "AHU-2".into(), zones: vec![Zone { id: 21, name: "Core".into(), room_ids: vec![] }], ..Default::default() },
         ]
     }
 

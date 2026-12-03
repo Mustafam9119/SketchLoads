@@ -56,7 +56,7 @@ Nothing is signed yet, so SmartScreen may ask: click "More info", then "Run anyw
 | `docs/` | Notes on how the canvas maps to SketchFlow. |
 
 ```
-cargo test --workspace          # 48 tests, each calculation checked by hand in its comments
+cargo test --workspace          # 47 tests, each calculation checked by hand in its comments
 cargo run -p sketchloads        # needs pdfium.dll / libpdfium.so next to the binary for PDFs
 ```
 

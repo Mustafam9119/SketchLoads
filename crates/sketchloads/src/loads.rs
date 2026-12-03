@@ -10,6 +10,8 @@
 //! The hourly Radiant Time Series method (ASHRAE) replaces this in a later version. Every default
 //! here is a starting value for the engineer to check against the project's code and brief.
 
+use crate::solar::Shade;
+use crate::walls::WallKind;
 use serde::{Deserialize, Serialize};
 
 /// Air: ρ·cp ≈ 1.2 kJ/m³·K, so sensible W = 1.2 × L/s × ΔT.
@@ -17,7 +19,32 @@ pub const AIR_SENSIBLE: f64 = 1.2;
 /// Air: ρ·hfg ≈ 3.0 kJ/m³ per g/kg, so latent W = 3.0 × L/s × Δw.
 pub const AIR_LATENT: f64 = 3.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Method {
+    /// 24-hour design day in each month, with thermal storage
+    #[default]
+    Hourly,
+    /// one steady-state peak
+    Quick,
+}
+/// How heavy the building fabric is: sets how long heat gains are stored before they become load.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Weight {
+    Light,
+    #[default]
+    Medium,
+    Heavy,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Glazing {
+    pub name: String,
+    pub u: f64,
+    /// solar heat gain coefficient (0–1)
+    pub shgc: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Design {
     pub location: String,
     pub winter_out_c: f64,
@@ -43,6 +70,28 @@ pub struct Design {
     pub heat_margin: f64,
     pub cool_margin: f64,
     pub types: Vec<SpaceType>,
+    pub method: Method,
+    /// direction of true north on the plan, degrees clockwise from "up the page"
+    pub north_deg: f64,
+    /// U-value of walls next to unconditioned rooms
+    pub u_partition: f64,
+    /// share of the indoor-outdoor temperature difference across a partition (0.5 = the
+    /// unconditioned room sits halfway between inside and outside)
+    pub partition_dt_fraction: f64,
+    pub glazings: Vec<Glazing>,
+    pub weight: Weight,
+    /// sol-air factor α/ho for walls and roofs (m²K/W): about 0.026 light colours, 0.052 dark
+    pub solair_factor: f64,
+    pub ground_reflectance: f64,
+    /// plant diversity (0.25–1.0) on people, lighting and equipment
+    pub diversity_people: f64,
+    pub diversity_lights: f64,
+    pub diversity_equipment: f64,
+    /// construction names from the library; empty = use the U-values typed above
+    pub wall_construction: String,
+    pub roof_construction: String,
+    /// the project's own constructions (added to the starter library)
+    pub custom_constructions: Vec<crate::constructions::Construction>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -58,6 +107,28 @@ pub struct SpaceType {
     pub oa_l_s_m2: f64,
     pub sensible_w_person: f64,
     pub latent_w_person: f64,
+    /// occupied hours (clock): people, lighting, equipment and ventilation run from start to end
+    #[serde(default = "occ_start")]
+    pub occ_start: f64,
+    #[serde(default = "occ_end")]
+    pub occ_end: f64,
+}
+fn occ_start() -> f64 {
+    8.0
+}
+fn occ_end() -> f64 {
+    18.0
+}
+impl SpaceType {
+    /// 1 during occupied hours, 0 outside them.
+    pub fn schedule(&self, hour: usize) -> f64 {
+        let h = hour as f64;
+        if h >= self.occ_start && h < self.occ_end {
+            1.0
+        } else {
+            0.0
+        }
+    }
 }
 
 fn st(name: &str, m2p: f64, light: f64, equip: f64, oa_p: f64, oa_a: f64) -> SpaceType {
@@ -70,6 +141,8 @@ fn st(name: &str, m2p: f64, light: f64, equip: f64, oa_p: f64, oa_a: f64) -> Spa
         oa_l_s_m2: oa_a,
         sensible_w_person: 75.0,
         latent_w_person: 55.0,
+        occ_start: 8.0,
+        occ_end: 18.0,
     }
 }
 
@@ -104,6 +177,25 @@ impl Default for Design {
                 st("Store", 0.0, 5.0, 0.0, 0.0, 0.0),
                 st("Other", 10.0, 7.0, 5.0, 10.0, 0.0),
             ],
+            method: Method::Hourly,
+            north_deg: 0.0,
+            u_partition: 1.5,
+            partition_dt_fraction: 0.5,
+            glazings: vec![
+                Glazing { name: "Single clear".into(), u: 5.8, shgc: 0.8 },
+                Glazing { name: "Single tinted".into(), u: 5.8, shgc: 0.6 },
+                Glazing { name: "Double clear".into(), u: 2.8, shgc: 0.7 },
+                Glazing { name: "Double low-e".into(), u: 1.8, shgc: 0.4 },
+            ],
+            weight: Weight::Medium,
+            solair_factor: 0.04,
+            ground_reflectance: 0.2,
+            diversity_people: 1.0,
+            diversity_lights: 1.0,
+            diversity_equipment: 1.0,
+            wall_construction: String::new(),
+            roof_construction: String::new(),
+            custom_constructions: vec![],
         }
     }
 }
@@ -124,8 +216,88 @@ pub struct RoomInput {
     pub people: Option<f64>,
 }
 
+/// One window as the engine sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowIn {
+    pub width: f64,
+    pub height: f64,
+    pub sill: f64,
+    pub u: f64,
+    pub shgc: f64,
+    pub shade: Shade,
+    /// plan position of the window's centre, and the unit direction of its wall (for shadows of buildings)
+    pub centre: (f64, f64),
+    pub along: (f64, f64),
+}
+impl WindowIn {
+    pub fn area(&self) -> f64 {
+        self.width * self.height
+    }
+}
+/// One wall piece as the engine sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WallIn {
+    pub kind: WallKind,
+    pub length: f64,
+    /// compass bearing of the outward normal
+    pub azimuth: f64,
+    pub windows: Vec<WindowIn>,
+}
+/// How a room's outdoor air is set when it is not taken from the space type.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum OaSpec {
+    /// air changes per hour of ventilation
+    Ach(f64),
+    /// fixed L/s
+    Fixed(f64),
+}
+/// A room with its walls, for both calculation methods.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoomGeom {
+    pub area: f64,
+    pub height: f64,
+    pub walls: Vec<WallIn>,
+    pub space_type: String,
+    pub window_ratio: Option<f64>,
+    pub roof_exposed: bool,
+    pub floor_exposed: bool,
+    pub people: Option<f64>,
+    pub oa: Option<OaSpec>,
+}
+
+/// Areas and steady coefficients of a room's envelope, shared by both methods.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Envelope {
+    pub wall_area: f64,
+    pub window_area: f64,
+    /// U·A of external walls, of glass, of roof, of exposed floor (W/K)
+    pub ua_wall: f64,
+    pub ua_glass: f64,
+    pub ua_roof: f64,
+    pub ua_floor: f64,
+    /// U·A of partitions already multiplied by the partition temperature fraction (W/K)
+    pub ua_partition: f64,
+    /// Σ glass area × solar factor (m²), for the quick method's single peak solar value
+    pub solar_aperture: f64,
+    pub people: f64,
+    /// ventilation and infiltration, L/s
+    pub vent_l_s: f64,
+    pub infil_l_s: f64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Loads {
+    /// month (1–12) and clock hour of the cooling peak; month 0 = steady-state estimate
+    pub peak_month: u8,
+    pub peak_hour: u8,
+    /// latent from people, and from outdoor air (W, before margin)
+    pub lat_people: f64,
+    pub lat_air: f64,
+    /// room sensible and latent cooling without outdoor air, incl. margin (W): what the supply air removes
+    pub rsh: f64,
+    pub rlh: f64,
+    /// ventilation part of the outdoor air (L/s); the rest of `oa_l_s` is infiltration
+    pub vent_l_s: f64,
     pub wall_area: f64,
     pub window_area: f64,
     pub people: f64,
@@ -166,6 +338,11 @@ impl Loads {
         self.cool_air += o.cool_air;
         self.cool_sensible += o.cool_sensible;
         self.cool_latent += o.cool_latent;
+        self.lat_people += o.lat_people;
+        self.lat_air += o.lat_air;
+        self.rsh += o.rsh;
+        self.rlh += o.rlh;
+        self.vent_l_s += o.vent_l_s;
     }
 }
 
@@ -174,21 +351,87 @@ impl Design {
         self.types.iter().find(|t| t.name == name)
     }
 
-    pub fn room_loads(&self, r: &RoomInput) -> Loads {
+    /// Wall and roof U-values in use: from the constructions library when one is chosen.
+    pub fn u_wall_eff(&self) -> f64 {
+        crate::constructions::find(&self.custom_constructions, &self.wall_construction).map(|c| c.u_value()).unwrap_or(self.u_wall)
+    }
+    pub fn u_roof_eff(&self) -> f64 {
+        crate::constructions::find(&self.custom_constructions, &self.roof_construction).map(|c| c.u_value()).unwrap_or(self.u_roof)
+    }
+    /// Fabric weight in use: from the wall construction's surface density when one is chosen.
+    pub fn weight_eff(&self) -> Weight {
+        crate::constructions::find(&self.custom_constructions, &self.wall_construction).map(|c| c.weight()).unwrap_or(self.weight)
+    }
+
+    /// Areas, U·A values, people and outdoor air of a room.
+    pub fn envelope(&self, r: &RoomGeom) -> Envelope {
         let fallback = st("", 0.0, 0.0, 0.0, 0.0, 0.0);
         let t = self.space_type(&r.space_type).unwrap_or(&fallback);
-        let gross = r.ext_wall_len.max(0.0) * r.height.max(0.0);
         let wr = r.window_ratio.unwrap_or(self.window_ratio).clamp(0.0, 1.0);
-        let window = gross * wr;
-        let wall = gross - window;
-        let roof = if r.roof_exposed { r.area } else { 0.0 };
-        let floor = if r.floor_exposed { r.area } else { 0.0 };
-        let ua = self.u_wall * wall + self.u_window * window + self.u_roof * roof + self.u_floor * floor;
+        let h = r.height.max(0.0);
+        let mut e = Envelope::default();
+        for w in &r.walls {
+            let gross = w.length.max(0.0) * h;
+            match w.kind {
+                WallKind::Internal => {}
+                WallKind::Partition => e.ua_partition += self.u_partition * gross * self.partition_dt_fraction,
+                WallKind::External => {
+                    if w.windows.is_empty() {
+                        // no windows placed on this wall: the room's (or project's) window share applies
+                        let win = gross * wr;
+                        e.window_area += win;
+                        e.ua_glass += self.u_window * win;
+                        e.solar_aperture += win * self.shading_coeff;
+                        e.wall_area += gross - win;
+                    } else {
+                        let total: f64 = w.windows.iter().map(|x| x.area()).sum();
+                        let k = if total > gross && total > 0.0 { gross / total } else { 1.0 };
+                        for x in &w.windows {
+                            let a = x.area() * k;
+                            e.window_area += a;
+                            e.ua_glass += x.u * a;
+                            e.solar_aperture += x.shgc * a;
+                        }
+                        e.wall_area += gross - total * k;
+                    }
+                }
+            }
+        }
+        e.ua_wall = self.u_wall_eff() * e.wall_area;
+        e.ua_roof = if r.roof_exposed { self.u_roof_eff() * r.area } else { 0.0 };
+        e.ua_floor = if r.floor_exposed { self.u_floor * r.area } else { 0.0 };
+        e.people = r.people.unwrap_or(if t.m2_per_person > 0.0 { r.area / t.m2_per_person } else { 0.0 });
+        e.vent_l_s = match r.oa {
+            Some(OaSpec::Ach(ach)) => ach * r.area * h / 3.6,
+            Some(OaSpec::Fixed(v)) => v,
+            None => e.people * t.oa_l_s_person + r.area * t.oa_l_s_m2,
+        };
+        e.infil_l_s = self.infiltration_ach * r.area * h / 3.6; // ACH × m³ → L/s
+        e
+    }
 
-        let people = r.people.unwrap_or(if t.m2_per_person > 0.0 { r.area / t.m2_per_person } else { 0.0 });
-        let vent = people * t.oa_l_s_person + r.area * t.oa_l_s_m2;
-        let infil = self.infiltration_ach * r.area * r.height / 3.6; // ACH × m³ → L/s
-        let oa = vent + infil;
+    /// Quick estimate for a room described only by its external wall length (no orientation).
+    pub fn room_loads(&self, r: &RoomInput) -> Loads {
+        self.room_loads_geom(&RoomGeom {
+            area: r.area,
+            height: r.height,
+            walls: vec![WallIn { kind: WallKind::External, length: r.ext_wall_len, azimuth: 0.0, windows: vec![] }],
+            space_type: r.space_type.clone(),
+            window_ratio: r.window_ratio,
+            roof_exposed: r.roof_exposed,
+            floor_exposed: r.floor_exposed,
+            people: r.people,
+            oa: None,
+        })
+    }
+
+    /// Quick estimate: one steady-state peak (see the module notes).
+    pub fn room_loads_geom(&self, r: &RoomGeom) -> Loads {
+        let fallback = st("", 0.0, 0.0, 0.0, 0.0, 0.0);
+        let t = self.space_type(&r.space_type).unwrap_or(&fallback);
+        let e = self.envelope(r);
+        let ua = e.ua_wall + e.ua_glass + e.ua_roof + e.ua_floor + e.ua_partition;
+        let oa = e.vent_l_s + e.infil_l_s;
 
         let dt_h = (self.heat_in_c - self.winter_out_c).max(0.0);
         let dt_c = (self.summer_out_c - self.cool_in_c).max(0.0);
@@ -199,19 +442,27 @@ impl Design {
         let heating = (heat_conduction + heat_air) * (1.0 + self.heat_margin);
 
         let cool_conduction = ua * dt_c;
-        let cool_solar = window * self.peak_solar * self.shading_coeff;
-        let cool_people = people * t.sensible_w_person;
+        let cool_solar = e.solar_aperture * self.peak_solar;
+        let cool_people = e.people * t.sensible_w_person;
         let cool_lights = r.area * t.lighting_w_m2;
         let cool_equipment = r.area * t.equipment_w_m2;
         let cool_air = AIR_SENSIBLE * oa * dt_c;
         let m = 1.0 + self.cool_margin;
-        let cool_sensible = (cool_conduction + cool_solar + cool_people + cool_lights + cool_equipment + cool_air) * m;
-        let cool_latent = (people * t.latent_w_person + AIR_LATENT * oa * dw) * m;
+        let room_sensible = cool_conduction + cool_solar + cool_people + cool_lights + cool_equipment;
+        let lat_people = e.people * t.latent_w_person;
+        let lat_air = AIR_LATENT * oa * dw;
 
         Loads {
-            wall_area: wall,
-            window_area: window,
-            people,
+            peak_month: 0,
+            peak_hour: 0,
+            lat_people,
+            lat_air,
+            rsh: room_sensible * m,
+            rlh: lat_people * m,
+            vent_l_s: e.vent_l_s,
+            wall_area: e.wall_area,
+            window_area: e.window_area,
+            people: e.people,
             oa_l_s: oa,
             heat_conduction,
             heat_air,
@@ -222,8 +473,8 @@ impl Design {
             cool_lights,
             cool_equipment,
             cool_air,
-            cool_sensible,
-            cool_latent,
+            cool_sensible: (room_sensible + cool_air) * m,
+            cool_latent: (lat_people + lat_air) * m,
         }
     }
 }

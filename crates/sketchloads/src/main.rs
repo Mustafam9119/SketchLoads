@@ -14,7 +14,17 @@ use sketchloads_canvas::{self as canvas, import, Bg, Camera, Snap, SnapCfg, Snap
 use std::path::PathBuf;
 
 mod loads;
+mod systems;
 use loads::{Design, Loads, RoomInput};
+use std::collections::HashMap;
+use systems::{Ahu, Zone};
+
+/// Plan colours per AHU (rooms not on a system keep the default blue-grey).
+const AHU_COLOURS: [(u8, u8, u8); 8] = [(0x17, 0x69, 0xA8), (0x2E, 0x8B, 0x57), (0x8E, 0x44, 0xAD), (0x00, 0x8B, 0x8B), (0xB5, 0x65, 0x1D), (0xC2, 0x18, 0x5B), (0x55, 0x6B, 0x2F), (0x45, 0x5A, 0x64)];
+fn ahu_colour(i: usize) -> Color32 {
+    let (r, g, b) = AHU_COLOURS[i % AHU_COLOURS.len()];
+    Color32::from_rgb(r, g, b)
+}
 
 const ROOM_FILL: Color32 = Color32::from_rgba_premultiplied(3, 12, 18, 28);
 const ROOM_SEL_FILL: Color32 = Color32::from_rgba_premultiplied(37, 22, 0, 40);
@@ -98,6 +108,9 @@ struct ProjectFile {
     next_id: u32,
     #[serde(default)]
     design: Design,
+    /// systems (added in v0.3; older files have none)
+    #[serde(default)]
+    ahus: Vec<Ahu>,
     levels: Vec<LevelFile>,
 }
 
@@ -124,6 +137,8 @@ struct ImportState {
 struct App {
     design: Design,
     show_design: bool,
+    ahus: Vec<Ahu>,
+    show_summary: bool,
     levels: Vec<Level>,
     cur: usize,
     cam: Camera,
@@ -165,6 +180,8 @@ impl App {
             toast: None,
             design: Design::default(),
             show_design: false,
+            ahus: vec![],
+            show_summary: false,
             path: None,
             pointer: None,
             pending: None,
@@ -219,6 +236,7 @@ impl App {
             version: 1,
             next_id: self.next_id,
             design: self.design.clone(),
+            ahus: self.ahus.clone(),
             levels: self
                 .levels
                 .iter()
@@ -245,15 +263,32 @@ impl App {
         let Some(path) = rfd::FileDialog::new().add_filter("SketchLoads project", &["sketchloads"]).pick_file() else { return };
         self.open_path(ctx, path);
     }
+    /// Replace the project with the contents of a project file (which must have a level).
+    fn apply_file(&mut self, f: ProjectFile) {
+        *self = App::new();
+        self.next_id = f.next_id;
+        self.design = f.design;
+        self.ahus = f.ahus;
+        self.levels = f.levels.into_iter().map(|l| Level { id: l.id, name: l.name, bgs: l.bgs.into_iter().map(Bg::from).collect(), rooms: l.rooms }).collect();
+        self.prune_systems();
+    }
+    /// Take deleted rooms off their zones.
+    fn prune_systems(&mut self) {
+        let ids: Vec<u32> = self.levels.iter().flat_map(|l| l.rooms.iter().map(|r| r.id)).collect();
+        systems::prune(&mut self.ahus, &|id| ids.contains(&id));
+    }
+    fn new_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
     /// Open a project file (from File > Open, or a .sketchloads file double-clicked in Windows).
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         let res: Result<ProjectFile, String> = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
         match res {
             Ok(f) if !f.levels.is_empty() => {
-                *self = App::new();
-                self.next_id = f.next_id;
-                self.design = f.design;
-                self.levels = f.levels.into_iter().map(|l| Level { id: l.id, name: l.name, bgs: l.bgs.into_iter().map(Bg::from).collect(), rooms: l.rooms }).collect();
+                self.apply_file(f);
                 self.path = Some(path);
             }
             Ok(_) => self.toast(ctx, "That project has no levels."),
@@ -567,7 +602,20 @@ impl App {
 
     /// The loads of every room on the current level (walls shared with another room are inside walls).
     fn level_loads(&self) -> Vec<Loads> {
-        let rooms = &self.level().rooms;
+        self.loads_on(self.cur)
+    }
+    /// Loads of every room in the project, by room id.
+    fn all_room_loads(&self) -> HashMap<u32, Loads> {
+        let mut m = HashMap::new();
+        for li in 0..self.levels.len() {
+            for (r, l) in self.levels[li].rooms.iter().zip(self.loads_on(li)) {
+                m.insert(r.id, l);
+            }
+        }
+        m
+    }
+    fn loads_on(&self, li: usize) -> Vec<Loads> {
+        let rooms = &self.levels[li].rooms;
         (0..rooms.len())
             .map(|i| {
                 let r = &rooms[i];
@@ -592,7 +640,15 @@ impl App {
         for (i, r) in rooms.iter().enumerate() {
             let sel = self.sel == Some(i);
             let sp: Vec<Pos2> = r.pts.iter().map(|(x, y)| self.cam.w2s(rect, *x, *y)).collect();
-            fill_polygon(painter, &sp, if sel { ROOM_SEL_FILL } else { ROOM_FILL });
+            let fill = match systems::ahu_index_of(&self.ahus, r.id) {
+                _ if sel => ROOM_SEL_FILL,
+                Some(ai) => {
+                    let c = ahu_colour(ai);
+                    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 46)
+                }
+                None => ROOM_FILL,
+            };
+            fill_polygon(painter, &sp, fill);
             let col = if sel { canvas::SELECT } else { canvas::WATER };
             painter.add(egui::Shape::closed_line(sp.clone(), Stroke::new(if sel { 2.5_f32 } else { 1.5_f32 }, col)));
         }
@@ -735,6 +791,10 @@ impl App {
                 let mut delete = false;
                 let types: Vec<String> = self.design.types.iter().map(|t| t.name.clone()).collect();
                 let wr_default = self.design.window_ratio;
+                let zone_opts = systems::zone_options(&self.ahus);
+                let room_id = self.levels[self.cur].rooms[i].id;
+                let cur_zone = systems::zone_of(&self.ahus, room_id);
+                let mut new_zone: Option<Option<(u32, u32)>> = None;
                 let l = ld[i].clone();
                 let r = &mut self.levels[self.cur].rooms[i];
                 ui.strong("Selected room");
@@ -754,6 +814,22 @@ impl App {
                     ui.end_row();
                     ui.label("Area · volume");
                     ui.label(format!("{:.2} m² · {:.1} m³", r.area(), r.area() * r.height));
+                    ui.end_row();
+                    ui.label("Zone");
+                    let cur_name = cur_zone.and_then(|c| zone_opts.iter().find(|o| (o.0, o.1) == c)).map(|o| o.2.clone()).unwrap_or_else(|| "Not on a system".into());
+                    egui::ComboBox::from_id_salt("rzone").selected_text(cur_name).show_ui(ui, |ui| {
+                        if ui.selectable_label(cur_zone.is_none(), "Not on a system").clicked() {
+                            new_zone = Some(None);
+                        }
+                        for (aid, zid, name) in &zone_opts {
+                            if ui.selectable_label(cur_zone == Some((*aid, *zid)), name).clicked() {
+                                new_zone = Some(Some((*aid, *zid)));
+                            }
+                        }
+                        if zone_opts.is_empty() {
+                            ui.label(egui::RichText::new("Add an AHU under Systems first.").small().color(Color32::GRAY));
+                        }
+                    });
                     ui.end_row();
                     ui.label("Windows");
                     ui.horizontal(|ui| {
@@ -811,6 +887,9 @@ impl App {
                     });
                     ui.label(egui::RichText::new(format!("External wall {:.1} m² + glass {:.1} m² · outdoor air {:.0} L/s · margins included", l.wall_area, l.window_area, l.oa_l_s)).small().color(Color32::GRAY));
                 });
+                if let Some(z) = new_zone {
+                    systems::assign(&mut self.ahus, room_id, z);
+                }
                 if ui.button("Delete room").clicked() {
                     delete = true;
                 }
@@ -819,10 +898,201 @@ impl App {
                     self.sel = None;
                 }
             }
+            self.systems_section(ui);
             ui.separator();
             ui.label(egui::RichText::new("Preliminary peak loads (steady state). Check the design data for each project. The hourly RTS method comes next.").small().color(Color32::GRAY));
           });
         });
+    }
+
+    // ------------------------------------------------------------ systems (AHU > zone > room)
+    fn systems_section(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        let mut add_ahu = false;
+        ui.horizontal(|ui| {
+            ui.heading("Systems");
+            add_ahu = ui.button("+ AHU").clicked();
+            if ui.button("Summary…").clicked() {
+                self.show_summary = true;
+            }
+        });
+        if add_ahu {
+            let (aid, zid) = (self.new_id(), self.new_id());
+            let n = self.ahus.len() + 1;
+            self.ahus.push(Ahu { id: aid, name: format!("AHU-{n}"), zones: vec![Zone { id: zid, name: "Zone 1".into(), room_ids: vec![] }] });
+        }
+        if self.ahus.is_empty() {
+            ui.label(egui::RichText::new("No systems yet. Add an AHU, then put each room in a zone.").color(Color32::GRAY));
+            return;
+        }
+        let totals = systems::subtotals(&self.ahus, &self.all_room_loads());
+        let kw = |l: &Loads| format!("H {:.1} · C {:.1} kW", l.heating / 1000.0, l.cool_total() / 1000.0);
+        let (mut add_zone, mut del_ahu, mut del_zone) = (None, None, None);
+        for (ai, a) in self.ahus.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                ui.painter().rect_filled(r, 2.0, ahu_colour(ai));
+                ui.add(egui::TextEdit::singleline(&mut a.name).desired_width(90.0));
+                ui.label(egui::RichText::new(kw(&totals[ai].total)).strong());
+            });
+            for (zi, z) in a.zones.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    ui.add(egui::TextEdit::singleline(&mut z.name).desired_width(82.0));
+                    ui.label(format!("{} rooms · {}", z.room_ids.len(), kw(&totals[ai].zones[zi])));
+                    if ui.small_button("Remove").on_hover_text("Remove this zone. Its rooms come off the system.").clicked() {
+                        del_zone = Some((ai, zi));
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                if ui.small_button("+ Zone").clicked() {
+                    add_zone = Some(ai);
+                }
+                if ui.small_button("Remove AHU").on_hover_text("Remove this AHU and its zones. Its rooms come off the system.").clicked() {
+                    del_ahu = Some(ai);
+                }
+            });
+        }
+        if let Some(ai) = add_zone {
+            let id = self.new_id();
+            let n = self.ahus[ai].zones.len() + 1;
+            self.ahus[ai].zones.push(Zone { id, name: format!("Zone {n}"), room_ids: vec![] });
+        }
+        if let Some((ai, zi)) = del_zone {
+            self.ahus[ai].zones.remove(zi);
+        }
+        if let Some(ai) = del_ahu {
+            self.ahus.remove(ai);
+        }
+        ui.label(egui::RichText::new("AHU and zone figures are sums of room peaks. Put a room in a zone from Selected room > Zone.").small().color(Color32::GRAY));
+    }
+
+    /// Select a room anywhere in the project (switches level if needed).
+    fn select_room(&mut self, room_id: u32) {
+        for (li, l) in self.levels.iter().enumerate() {
+            if let Some(ri) = l.rooms.iter().position(|r| r.id == room_id) {
+                if li != self.cur {
+                    self.cur = li;
+                    self.bg_sel = 0;
+                    self.need_fit = true;
+                }
+                self.set_tool(Tool::Select);
+                self.sel = Some(ri);
+                return;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ project summary
+    fn summary_window(&mut self, ctx: &egui::Context) {
+        if !self.show_summary {
+            return;
+        }
+        let all = self.all_room_loads();
+        let totals = systems::subtotals(&self.ahus, &all);
+        // per room: (name, level, area, problems)
+        let mut info: HashMap<u32, (String, String, f64, Vec<&'static str>)> = HashMap::new();
+        let mut order: Vec<u32> = vec![];
+        for l in &self.levels {
+            for r in &l.rooms {
+                let p = systems::room_problems(r.area(), r.height, self.design.space_type(&r.space_type).is_some(), systems::zone_of(&self.ahus, r.id).is_some());
+                info.insert(r.id, (r.name.clone(), l.name.clone(), r.area(), p));
+                order.push(r.id);
+            }
+        }
+        let ok = Color32::from_rgb(0x2E, 0x7D, 0x32);
+        let mut pick = None;
+        let mut open = true;
+        egui::Window::new("Project summary").open(&mut open).default_width(640.0).default_height(520.0).show(ctx, |ui| {
+            let n_bad = info.values().filter(|i| !i.3.is_empty()).count();
+            if order.is_empty() {
+                ui.label("No rooms yet. Trace rooms on the plan first.");
+            } else if n_bad == 0 {
+                ui.colored_label(ok, "All rooms are valid. The calculation is ready.");
+            } else {
+                ui.colored_label(canvas::RED, format!("{n_bad} of {} rooms need attention. Click a room to go to it.", order.len()));
+            }
+            ui.label(egui::RichText::new("AHU and zone loads are sums of room peaks.").small().color(Color32::GRAY));
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("summary").striped(true).num_columns(6).spacing([14.0, 5.0]).show(ui, |ui| {
+                    for h in ["Item", "Level", "Area m²", "Heat kW", "Cool kW", "Inputs"] {
+                        ui.strong(h);
+                    }
+                    ui.end_row();
+                    let status = |ui: &mut egui::Ui, p: &[&str]| {
+                        if p.is_empty() {
+                            ui.colored_label(ok, "OK");
+                        } else {
+                            ui.colored_label(canvas::RED, format!("Check: {}", p.join(", ")));
+                        }
+                    };
+                    let mut room_row = |ui: &mut egui::Ui, id: u32, indent: &str| {
+                        let Some((name, level, area, p)) = info.get(&id) else { return };
+                        if ui.selectable_label(false, format!("{indent}{name}")).on_hover_text("Go to this room").clicked() {
+                            pick = Some(id);
+                        }
+                        ui.label(level);
+                        ui.label(format!("{:.1}", area));
+                        let l = all.get(&id).cloned().unwrap_or_default();
+                        ui.label(format!("{:.2}", l.heating / 1000.0));
+                        ui.label(format!("{:.2}", l.cool_total() / 1000.0));
+                        status(ui, p);
+                        ui.end_row();
+                    };
+                    for (ai, a) in self.ahus.iter().enumerate() {
+                        let t = &totals[ai];
+                        let rooms_bad = a.zones.iter().flat_map(|z| &z.room_ids).any(|id| info.get(id).map(|i| !i.3.is_empty()).unwrap_or(false));
+                        let mut p = vec![];
+                        if a.zones.is_empty() {
+                            p.push("no zones");
+                        } else if a.zones.iter().all(|z| z.room_ids.is_empty()) {
+                            p.push("no rooms");
+                        }
+                        if rooms_bad {
+                            p.push("a room needs attention");
+                        }
+                        ui.label(egui::RichText::new(&a.name).strong().color(ahu_colour(ai)));
+                        ui.label("");
+                        let area: f64 = a.zones.iter().flat_map(|z| &z.room_ids).filter_map(|id| info.get(id)).map(|i| i.2).sum::<f64>() + 0.0;
+                        ui.strong(format!("{:.1}", area));
+                        ui.strong(format!("{:.2}", t.total.heating / 1000.0));
+                        ui.strong(format!("{:.2}", t.total.cool_total() / 1000.0));
+                        status(ui, &p);
+                        ui.end_row();
+                        for (zi, z) in a.zones.iter().enumerate() {
+                            ui.label(format!("    {}", z.name));
+                            ui.label("");
+                            let area: f64 = z.room_ids.iter().filter_map(|id| info.get(id)).map(|i| i.2).sum::<f64>() + 0.0;
+                            ui.label(format!("{:.1}", area));
+                            ui.label(format!("{:.2}", t.zones[zi].heating / 1000.0));
+                            ui.label(format!("{:.2}", t.zones[zi].cool_total() / 1000.0));
+                            status(ui, if z.room_ids.is_empty() { &["no rooms"] } else { &[] });
+                            ui.end_row();
+                            for id in &z.room_ids {
+                                room_row(ui, *id, "        ");
+                            }
+                        }
+                    }
+                    let loose: Vec<u32> = order.iter().copied().filter(|id| systems::zone_of(&self.ahus, *id).is_none()).collect();
+                    if !loose.is_empty() {
+                        ui.label(egui::RichText::new("Not on a system").strong());
+                        for _ in 0..5 {
+                            ui.label("");
+                        }
+                        ui.end_row();
+                        for id in loose {
+                            room_row(ui, id, "    ");
+                        }
+                    }
+                });
+            });
+        });
+        self.show_summary = open;
+        if let Some(id) = pick {
+            self.select_room(id);
+        }
     }
 
     // ------------------------------------------------------------ design data
@@ -976,6 +1246,9 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("SketchLoads").strong().color(canvas::RED));
                 ui.separator();
+                if ui.button("Summary").clicked() {
+                    self.show_summary = true;
+                }
                 if ui.button("Design data").clicked() {
                     self.show_design = true;
                 }
@@ -1007,6 +1280,8 @@ impl eframe::App for App {
         self.plan(ctx);
         self.import_window(ctx);
         self.design_window(ctx);
+        self.summary_window(ctx);
+        self.prune_systems();
         self.calibrate_dialog(ctx);
     }
 }
@@ -1044,5 +1319,56 @@ mod tests {
         assert!((canvas::poly_area(&f.levels[0].rooms[0].pts) - 24.0).abs() < 1e-9);
         let bg: Bg = f.levels[0].bgs.pop().map(Bg::from).unwrap();
         assert_eq!(bg, a.levels[0].bgs[0]);
+    }
+
+    fn room(id: u32, x: f64) -> Room {
+        // 10 x 8 m offices standing apart, so every wall is external and all six have the same load
+        Room { id, name: format!("Room {id}"), pts: vec![(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 8.0), (x, 8.0)], height: 2.7, space_type: "Office".into(), window_ratio: None, roof_exposed: true, floor_exposed: false, people: None }
+    }
+
+    #[test]
+    fn systems_save_reopen_and_subtotal() {
+        // 2 AHUs, 3 zones, 6 rooms: AHU-1 = North (rooms 1, 2) + South (3); AHU-2 = Core (4, 5, 6).
+        let mut a = App::new();
+        for i in 1..=6u32 {
+            a.levels[0].rooms.push(room(i, i as f64 * 20.0));
+        }
+        a.next_id = 30;
+        a.ahus = vec![
+            Ahu { id: 10, name: "AHU-1".into(), zones: vec![Zone { id: 11, name: "North".into(), room_ids: vec![1, 2] }, Zone { id: 12, name: "South".into(), room_ids: vec![3] }] },
+            Ahu { id: 20, name: "AHU-2".into(), zones: vec![Zone { id: 21, name: "Core".into(), room_ids: vec![4, 5, 6] }] },
+        ];
+        let json = serde_json::to_string(&a.to_file()).unwrap();
+        let mut b = App::new();
+        b.apply_file(serde_json::from_str(&json).unwrap());
+        assert_eq!(b.ahus, a.ahus);
+        let all = b.all_room_loads();
+        let one = all[&1].clone();
+        assert!(one.heating > 0.0 && all.values().all(|l| (l.heating - one.heating).abs() < 1e-6));
+        let t = systems::subtotals(&b.ahus, &all);
+        let close = |x: f64, y: f64| (x - y).abs() < 1e-6;
+        assert!(close(t[0].zones[0].heating, 2.0 * one.heating));
+        assert!(close(t[0].zones[1].cool_total(), one.cool_total()));
+        assert!(close(t[0].total.heating, 3.0 * one.heating));
+        assert!(close(t[1].total.cool_total(), 3.0 * one.cool_total()));
+        // deleting a room takes it off its zone
+        b.levels[0].rooms.retain(|r| r.id != 2);
+        b.prune_systems();
+        assert_eq!(b.ahus[0].zones[0].room_ids, vec![1]);
+    }
+
+    #[test]
+    fn v0_2_project_file_still_opens() {
+        // as saved by v0.2: no "ahus", rooms without the optional fields, no "design"
+        let old = r#"{"app":"SketchLoads","version":1,"next_id":3,"levels":[{"id":"L1","name":"Ground","bgs":[],
+            "rooms":[{"id":1,"name":"Office 1","pts":[[0,0],[6,0],[6,4],[0,4]],"height":2.7,"space_type":"Office"},
+                     {"id":2,"name":"Store","pts":[[6,0],[9,0],[9,4],[6,4]],"height":2.7,"space_type":"Store","roof_exposed":false}]}]}"#;
+        let mut a = App::new();
+        a.apply_file(serde_json::from_str(old).unwrap());
+        assert!(a.ahus.is_empty());
+        assert_eq!(a.levels[0].rooms.len(), 2);
+        assert!(a.levels[0].rooms[0].roof_exposed && !a.levels[0].rooms[1].roof_exposed);
+        assert_eq!(a.design, Design::default());
+        assert!((a.all_room_loads()[&1].wall_area - (6.0 + 4.0 + 6.0) * 2.7 * 0.7).abs() < 1e-9);
     }
 }

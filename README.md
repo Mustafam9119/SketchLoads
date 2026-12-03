@@ -6,7 +6,7 @@ SketchLoads is an AES desktop app for Windows, written in Rust. Drawings are imp
 
 Owner: Rami Qureshi (AES Software Development) · Reviewer: Chen Wei
 
-## What it does (v0.2)
+## What it does (v0.3)
 - **Drawings:** imports a PDF page (through Pdfium) or an image at 1:N, or sets the scale from two points a known distance apart. A drawing can be shown in colour, grey or halftone, with its own opacity.
 - **Tracing:** rooms are traced corner by corner, as in SketchFlow. Click each corner. Enter, double-click, right-click or clicking the first corner finishes the room; Backspace removes the last corner and Esc cancels. Corners and walls snap, and Shift or Ortho squares the line.
 - **External walls are found from the trace.** A wall shared with another room is an inside wall. External walls are drawn in red.
@@ -16,6 +16,8 @@ Owner: Rami Qureshi (AES Software Development) · Reviewer: Chen Wei
   - **Cooling, latent:** people, plus outdoor air at 3.0 × L/s × Δw.
 - **Design data:** climate, U-values, window share, solar, infiltration, margins and a table of space types. Each room can override its window share and people count, and set whether its roof and floor are exposed.
 - **Results:** per room, per level and in W/m², with a breakdown for each room.
+- **Systems:** AHU → zone → room. Each room goes in one zone, rooms are coloured by AHU on the plan, and zones and AHUs show their totals. These totals are sums of room peaks until the hourly method arrives.
+- **Project summary:** every AHU, zone and room on one screen, with "OK" or the reason it needs attention (not in a zone, zero area, no height, unknown space type). Click a room to go to it.
 - **Projects:** levels, `.sketchloads` project files, and `SketchLoads.exe plan.pdf` opens a drawing straight from the command line.
 
 **The defaults are starting values (Brisbane-like) only. Check them on every project** against the climate data, NCC Section J and the brief.
@@ -35,16 +37,13 @@ Nothing is signed yet, so SmartScreen may ask: click "More info", then "Run anyw
 | Folder | What |
 |---|---|
 | `crates/canvas` | The tracing canvas: camera, grid background and theme, PDF and image import, underlays, snapping, corner tracing, calibration and polygon geometry. It's taken from SketchFlow v1.2.4 (`plan.rs`, `io.rs`, `core::drawing`) and kept in step with it by hand. |
-| `crates/sketchloads` | The app (`main.rs`) and the load engine (`loads.rs`, which doesn't depend on the drawing code). |
+| `crates/sketchloads` | The app (`main.rs`), the load engine (`loads.rs`) and systems (`systems.rs`). The engine files have no drawing or screen code. |
 | `docs/` | Notes on how the canvas maps to SketchFlow. |
 
 ```
-cargo test --workspace          # 10 tests, including a hand-checked office load
+cargo test --workspace          # 16 tests, including a hand-checked office load
 cargo run -p sketchloads        # needs pdfium.dll / libpdfium.so next to the binary for PDFs
 ```
 
 ## Next
-1. The hourly Radiant Time Series method (ASHRAE), solar by orientation, climate files and a constructions library.
-2. A PDF load report.
-3. More of SketchFlow's plan tools: dimensions, multiple selection with move and copy, and moving a drawing with the mouse.
-4. An installer (Inno Setup, as for SketchFlow) and code signing.
+The phases are in `docs/BUILD-BRIEF.md`. Phase 1 (systems and summary) is done. Phase 2 is walls with orientation, windows placed on walls, and walls next to unconditioned rooms.
